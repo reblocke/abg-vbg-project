@@ -24,6 +24,6 @@ The data custodian or analyst should retain, in approved private storage:
 
 ## Public reproducibility boundary
 
-The public repository provides the complete statistical implementation, locked R environment, and selected aggregate review outputs. It does not provide a synthetic dataset and cannot reproduce the full analysis without separately authorized access to the restricted inputs.
+The public repository provides the statistical implementation, locked R environment and selected aggregate review outputs. The supplemental workbook includes a synthetic fixture generator for testing the full rendering workflow. Reproducing the study estimates requires authorized access to the encounter extract and the mortality v3 release. [Setup and rendering instructions](README.md)
 
 Release artifacts must pass direct-identifier, row-level-data, absolute-path, and disclosure review before publication. Screening flags are review prompts and do not replace institutional or data-use requirements.
