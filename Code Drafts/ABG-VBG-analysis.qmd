@@ -12319,6 +12319,23 @@ build_common_std_source_df <- function(d, imp_index, adj_vars = adj_core) {
   profiles
 }
 
+# The GBM fits use observed data. When their reference covariates need
+# completion, give each eligible encounter equal weight across the same
+# completed populations used to standardize the primary predictions.
+gbm_reference_profiles <- function(observed, completed_profiles, adj_vars = adj_core) {
+  if (!length(completed_profiles)) return(build_common_std_source_df(observed, 0L, adj_vars))
+
+  eligible <- nrow(observed)
+  if (!all(vapply(completed_profiles, function(p) sum(p$.frequency) == eligible, logical(1)))) {
+    stop("Each completed GBM reference population must include every eligible encounter.")
+  }
+  pooled <- dplyr::bind_rows(completed_profiles) |>
+    dplyr::summarise(.frequency = sum(.data$.frequency) / length(completed_profiles),
+                     .by = dplyr::all_of(adj_vars))
+  attr(pooled, "n_available") <- eligible
+  pooled
+}
+
 # With additive logit models, changing the gas gives the same design-row
 # difference for every profile. Preserve the fitted terms (including knots).
 # Frequency-weighted probability and derivative sums equal direct row averages.
@@ -13525,9 +13542,12 @@ record_standardization_prediction_status <- function(imp_index, group, outcome_v
 
 std_spline_imp_rows <- list()
 std_cat3_imp_rows <- list()
+gbm_reference_needs_completion <- anyNA(subset_data[, adj_core, drop = FALSE])
+gbm_completed_profiles <- vector("list", if (gbm_reference_needs_completion) imp_n else 0L)
 for (imp_index in seq_len(imp_n)) {
   d_imp <- get_imp(imp_index)
   std_source_df <- build_common_std_source_df(d_imp, imp_index)
+  if (gbm_reference_needs_completion) gbm_completed_profiles[[imp_index]] <- std_source_df
   n_available_i <- attr(std_source_df, "n_available")
   n_standardized_i <- sum(std_source_df$.frequency)
 
@@ -13630,6 +13650,9 @@ for (imp_index in seq_len(imp_n)) {
   rm(d_imp, std_source_df)
   invisible(gc(FALSE))
 }
+
+gbm_common_std_source_df <- gbm_reference_profiles(subset_data, gbm_completed_profiles)
+rm(gbm_completed_profiles)
 
 standardization_prediction_status <- dplyr::bind_rows(standardization_prediction_status_rows)
 standardization_prediction_summary <- standardization_prediction_status |>
@@ -17420,8 +17443,6 @@ imputed_cat3_results <- normalize_cat3_key_results_or_df(
   context = "categorical imputed ORs"
 )
 
-gbm_common_std_source_df <- build_common_std_source_df(subset_data, imp_index = 0L)
-
 crude_cat3_probs <- predict_cat3_track_probs(
   crude_cat3_fits_abg,
   crude_cat3_fits_vbg,
@@ -19247,6 +19268,7 @@ writeLines(
     "# GBM Probability Standardization Audit",
     "",
     "GBM sensitivity-analysis predicted probabilities are marginally standardized to the same eligible source-cohort covariate distribution used by the primary probability outputs.",
+    if (gbm_reference_needs_completion) "Each completed imputation contributes equally to that reference distribution. The fitted GBM models use the observed data.",
     "",
     markdown_table(gbm_prob_audit_rows)
   ),

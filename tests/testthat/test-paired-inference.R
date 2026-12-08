@@ -179,6 +179,24 @@ testthat::test_that("three identical visits per patient recover the known design
                          rep(0, 3L), tolerance = 1e-12)
 })
 
+testthat::test_that("the GBM reference represents every encounter when adjustment covariates need completion", {
+  observed <- data.frame(age = c(40, 40, NA_real_, 70))
+  completions <- lapply(c(50, 70), function(imputed_age) {
+    data.frame(age = replace(observed$age, 3L, imputed_age))
+  })
+  profiles <- lapply(seq_along(completions), function(i) notebook$build_common_std_source_df(completions[[i]], i))
+
+  testthat::expect_identical(notebook$gbm_reference_profiles(completions[[1]], list()), profiles[[1]])
+  reference <- notebook$gbm_reference_profiles(observed, profiles)
+  risk <- function(age) stats::plogis(-3 + age / 15)
+  direct <- mean(vapply(completions, function(d) mean(risk(d$age)), numeric(1)))
+  testthat::expect_equal(sum(reference$.frequency), nrow(observed))
+  testthat::expect_equal(stats::weighted.mean(risk(reference$age), reference$.frequency), direct)
+  testthat::expect_error(notebook$build_common_std_source_df(observed, 1L), "completed adjustment")
+  profiles[[2]] <- notebook$build_common_std_source_df(completions[[2]][-1L, , drop = FALSE], 2L)
+  testthat::expect_error(notebook$gbm_reference_profiles(observed, profiles), "every eligible encounter")
+})
+
 testthat::test_that("exact source predictions, integrated priors and paired spline contrasts agree with direct calculation", {
   set.seed(1234)
   n <- 360L
