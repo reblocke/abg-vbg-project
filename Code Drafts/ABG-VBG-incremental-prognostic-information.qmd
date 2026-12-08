@@ -1,0 +1,1277 @@
+---
+title: "Incremental prognostic information from blood gases"
+subtitle: "Supplemental encounter-level analysis"
+format:
+  pdf:
+    pdf-engine: lualatex
+    geometry: margin=0.8in
+    number-sections: true
+execute:
+  echo: false
+  warning: false
+  message: false
+params:
+  run_mode: pilot
+  pilot_frac: 0.01
+---
+
+```{r}
+#| label: configure-analysis
+library(dplyr)
+library(ggplot2)
+library(glmnet)
+library(haven)
+library(fs)
+library(lubridate)
+library(tibble)
+set.seed(1234)
+id <- Sys.getenv("ABG_RUN_ID", format(Sys.time(), "supplement-%Y%m%dT%H%M%S"))
+project <- Sys.getenv("RENV_PROJECT", here::here())
+data_dir <- Sys.getenv("ABG_DATA_DIR", path(project, "data"))
+output <- Sys.getenv("ABG_RUN_DIR", path(project, "Results-incremental-prognostic-information", id))
+dir_create(output)
+stopifnot(length(dir_ls(output, all = TRUE)) == 0L)
+save_table <- function(x, name) {
+  write.csv(x, path(output, paste0(name, ".csv")), row.names = FALSE, na = "")
+}
+show_table <- function(x, caption) knitr::kable(x, digits = 3, caption = caption, booktabs = TRUE)
+brier_text <- function(x) formatC(x,format="f",digits=5)
+mode <- params$run_mode
+fraction <- as.numeric(params$pilot_frac)
+stopifnot(mode %in% c("full","pilot"), is.finite(fraction), fraction > 0, fraction <= 1,
+          mode != "full" || fraction == 1)
+source_file <- path(data_dir, "full_db.dta")
+fingerprint <- digest::digest(file = source_file, algo = "sha256", serialize = FALSE)
+demographics <- c("age_at_encounter","sex","race_ethnicity","location","encounter_type")
+conditions <- c("copd","asthma","osa","chf","phtn","ckd","dm")
+routine <- c("curr_bmi","temp_new","sbp","dbp","hr","sodium","serum_cr","serum_cl",
+            "serum_k","wbc","plt","serum_phos","serum_ca")
+entry <- c("ABG_rfs","VBG_rfs","OBESITY_rfs","PREDISPOSITION_rfs","RESPFAIL_rfs","VENTSUPPORT_rfs")
+gas_names <- c(ABG = "paco2", VBG = "vbg_co2")
+procedure_y <- c("imv_proc","niv_proc")
+outcomes <- c("death60", procedure_y, "hypercap_resp_failure")
+prior_dates <- paste0(conditions, "_first_date")
+pattern_fields <- c("has_abg","has_vbg")
+gas_dates <- c("paco2_date", "vbg_co2_date", paste0("paco2_date_", 1:3))
+fields <- unique(c("patient_id", "encounter_id", "pat_enc_hash", "encounter_date", demographics,
+                   conditions, routine, entry, unname(gas_names), outcomes[-1], "serum_hco3"))
+schema <- read_dta(source_file, n_max=0)
+synthetic <- identical(attr(schema,"label"),"Synthetic prognostic validation")
+source_kind <- if (synthetic) "Synthetic validation fixture" else "Governed encounter extract"
+header <- names(schema)
+date_map <- c(setNames(paste0(routine,"_date"),routine),setNames(prior_dates,conditions),
+              paco2="paco2_date",vbg_co2="vbg_co2_date",serum_hco3="serum_hco3_date")
+date_map["temp_new"] <- "new_temp_date"
+fields <- union(fields,intersect(c(unname(date_map),gas_dates,pattern_fields),header))
+missing_fields <- setdiff(fields,header)
+if (length(missing_fields)) stop("Missing required fields: ",paste(missing_fields,collapse=", "))
+
+# The release reader authenticates both source bundles and validates the complete parent join.
+# Only linkage and the three endpoint columns cross into R. Fixtures enter the identical R join.
+release_receipt <- "efbbb27c1c434fed60a63e0fdc60f49a587bd2226bafe4ed001eb703e701799d"
+read_mortality_projection <- function(release_dir, expected_receipt) {
+  release_dir <- normalizePath(release_dir,mustWork=TRUE)
+  python <- path(release_dir,"runtime-merged","bin","python")
+  program <- tempfile(fileext=".py")
+  projection <- tempfile(fileext=".csv.gz")
+  on.exit(unlink(c(program,projection)),add=TRUE)
+  writeLines(r"---(import json, os, sys
+from pathlib import Path
+os.umask(0o077)
+release = Path(sys.argv[1])
+config = json.loads((release / "release.json").read_text())
+if config["receipt_sha256"] != sys.argv[2]:
+    raise ValueError("Unexpected mortality v3 receipt")
+sys.path.insert(0, str(release))
+from use_mortality_v3 import join_for_analysis
+from trinetx_preprocessing.encounters.mortality import open_mortality_v3, join_mortality_v3
+variant = "AFTER_EXCLUSION"
+keys = ["patient_id", "encounter_id", "pat_enc_hash", "encounter_anchor_date"]
+parent = join_for_analysis(variant)[keys]
+cols = ["mortality_v3_index_date", "mortality_v3_60d_state",
+        "mortality_v3_60d_prior_prob_uniform", "mortality_v3_60d_reported_prob_uniform"]
+with open_mortality_v3(Path(config["bundle"]), variant=variant, receipt_path=Path(config["receipt"]),
+        expected_receipt_sha256=sys.argv[2], validation_report_path=Path(config["validation_report"])) as outcome:
+    rows = join_mortality_v3(parent, outcome, parent_variant=variant,
+                             parent_manifest_sha256=config["parent_manifest_sha256"], columns=cols)
+rows[keys + cols].to_csv(sys.argv[3], index=False, compression={"method": "gzip", "compresslevel": 1})
+)---",program)
+  status <- system2(python,c("-I",shQuote(program),shQuote(release_dir),shQuote(expected_receipt),shQuote(projection)))
+  if (status!=0L) stop("The authenticated mortality v3 parent join failed.")
+  readr::read_csv(projection,col_types=readr::cols(.default=readr::col_character()),
+                  trim_ws=FALSE,progress=FALSE,num_threads=1L)
+}
+fractional_mortality <- function(state, prior, reported) {
+  states <- c("definite","outside","no_record","possible","unresolved")
+  stopifnot(length(prior)==length(state),length(reported)==length(state),all(state %in% states))
+  probabilities <- cbind(prior,reported)
+  stopifnot(all(is.na(probabilities) | (is.finite(probabilities) & probabilities>=0 & probabilities<=1)))
+  possible <- state=="possible"
+  if (any(rowSums(!is.na(probabilities))[possible]==0)) stop("Possible mortality has no feasible convention probability.")
+  value <- as.numeric(state=="definite")
+  value[possible] <- rowMeans(probabilities[possible,,drop=FALSE],na.rm=TRUE)
+  value[state=="unresolved"] <- .5
+  value
+}
+attach_mortality <- function(keys, projection) {
+  required <- c("patient_id","encounter_id","pat_enc_hash","encounter_anchor_date","mortality_v3_index_date",
+                "mortality_v3_60d_state","mortality_v3_60d_prior_prob_uniform","mortality_v3_60d_reported_prob_uniform")
+  stopifnot(all(required %in% names(projection)),nrow(keys)==nrow(projection),
+            !anyNA(keys[c("patient_id","encounter_id","pat_enc_hash")]),
+            !anyNA(projection[c("patient_id","encounter_id","pat_enc_hash")]),
+            !anyDuplicated(keys$pat_enc_hash),!anyDuplicated(projection$pat_enc_hash))
+  i <- match(keys$pat_enc_hash,projection$pat_enc_hash)
+  stopifnot(!anyNA(i))
+  x <- projection[i,]
+  map <- unique(data.frame(stata=keys$patient_id,source=x$patient_id))
+  stopifnot(!anyDuplicated(map$stata),!anyDuplicated(map$source),
+            identical(as.character(keys$encounter_id),as.character(x$encounter_id)),
+            identical(as.numeric(keys$encounter_date),as.numeric(as.Date(x$mortality_v3_index_date))),
+            identical(as.Date(x$encounter_anchor_date),as.Date(x$mortality_v3_index_date)))
+  parse_probability <- function(x) {
+    number <- as.numeric(x)
+    stopifnot(all(is.na(x)==is.na(number)))
+    number
+  }
+  state <- x$mortality_v3_60d_state
+  tibble(mortality_state=state,death60=fractional_mortality(state,
+    parse_probability(x$mortality_v3_60d_prior_prob_uniform),
+    parse_probability(x$mortality_v3_60d_reported_prob_uniform)))
+}
+keys <- read_dta(source_file,col_select=all_of(c("patient_id","encounter_id","pat_enc_hash","encounter_date","age_at_encounter","encounter_type")))
+projection <- if (synthetic) {
+  readr::read_csv(path(data_dir,"mortality_v3_fixture.csv"),col_types=readr::cols(.default=readr::col_character()),
+                  trim_ws=FALSE,progress=FALSE,num_threads=1L)
+} else {
+  read_mortality_projection(Sys.getenv("ABGVBG_MORTALITY_V3_RELEASE_DIR",path(data_dir,"mortality-v3")),release_receipt)
+}
+mortality <- attach_mortality(keys,projection)
+mortality_sha <- digest::digest(list(keys$pat_enc_hash,mortality),algo="sha256")
+rm(projection)
+eligibility_reason <- function(keys) {
+  with(keys, case_when(encounter_type %in% 1 ~ "Ambulatory",
+                       !encounter_type %in% 2:3 ~ "Other or missing setting",
+                       is.na(age_at_encounter) | age_at_encounter < 18 ~ "Age under 18 or unknown",
+                       is.na(encounter_date) | year(encounter_date) != 2022 ~ "Outside 2022 or unknown date",
+                       .default = "Eligible"))
+}
+keys$eligibility <- eligibility_reason(keys)
+eligible <- which(keys$eligibility == "Eligible")
+stopifnot(length(eligible) > 0, !anyNA(keys$patient_id[eligible]),
+          !anyNA(keys$pat_enc_hash[eligible]), !anyDuplicated(keys$pat_enc_hash[eligible]))
+patient_pool <- sort(unique(keys$patient_id[eligible]))
+latest_eligible_day60 <- as.Date(max(keys$encounter_date[eligible])) + 60L
+selected <- patient_pool[sample.int(length(patient_pool), max(1, ceiling(fraction * length(patient_pool))))]
+rows <- eligible[keys$patient_id[eligible] %in% selected]
+cohort_flow <- tibble(stage = c("Source rows","Eligible adult 2022 ED/inpatient encounters","Sampled eligible encounters"),
+                      encounters = c(nrow(keys), length(eligible), length(rows)))
+d <- read_dta(source_file, col_select = all_of(fields))[rows, , drop=FALSE]
+d <- as_tibble(zap_labels(d))
+d <- bind_cols(d,mortality[rows,])
+rm(mortality)
+stopifnot(all(vapply(d[c(procedure_y,"hypercap_resp_failure",conditions,entry)],
+                     function(x) all(is.na(x) | x %in% 0:1),logical(1))))
+for (gas in gas_names) {
+  if (any(!is.na(d[[gas]]) & (!is.finite(d[[gas]]) | d[[gas]]<=2 | d[[gas]]>=250)))
+    stop("Gas outside the source cleaning bounds: ",gas)
+}
+expanded <- c(demographics,conditions,routine)
+categorical <- c("sex","race_ethnicity","location","encounter_type")
+recorded_gas_pattern <- function(paco2, vbg_co2) {
+  arterial <- !is.na(paco2)
+  venous <- !is.na(vbg_co2)
+  case_when(arterial & venous ~ "Both", arterial ~ "ABG", venous ~ "VBG",
+            .default = "Neither")
+}
+d$gas_pattern <- recorded_gas_pattern(d$paco2, d$vbg_co2)
+for (flag in setdiff(pattern_fields,names(d))) d[[flag]] <- NA_integer_
+save_table(d |> count(has_abg,has_vbg,gas_pattern,name="encounters"),"availability_audit")
+# Checked means a numerical result exists anywhere in this encounter. Source flags are audited.
+discordant <- with(d,is.na(has_abg) | is.na(has_vbg) | has_abg!=as.integer(!is.na(paco2)) |
+                      has_vbg!=as.integer(!is.na(vbg_co2)))
+d$has_abg <- as.integer(!is.na(d$paco2))
+d$has_vbg <- as.integer(!is.na(d$vbg_co2))
+save_table(cohort_flow,"cohort_flow")
+save_table(tibble(source_flag=entry,encounters=vapply(d[entry],function(x) sum(x==1,na.rm=TRUE),numeric(1))),
+           "cohort_entry_overlapping")
+
+chemistry_audit <- function(data, parent_keys, file, input_hash) {
+  verified <- rep(FALSE,nrow(data))
+  supplied <- 0L
+  dispositions <- tibble(reason="No independent chemistry file supplied",source_rows=0L)
+  if (file.exists(file)) {
+    h <- tryCatch(read.csv(file,colClasses="character"),error=function(e) NULL)
+    required <- c("pat_enc_hash","source_sha256","loinc","specimen","unit","value","method")
+    if (is.null(h) || !all(required %in% names(h))) {
+      supplied <- if(is.null(h)) NA_integer_ else nrow(h)
+      dispositions <- tibble(reason="Independent chemistry file unreadable or required metadata unavailable",source_rows=supplied)
+    } else {
+      supplied <- nrow(h)
+      value <- suppressWarnings(as.numeric(h$value))
+      reason <- case_when(
+        is.na(h$pat_enc_hash) | !h$pat_enc_hash %in% parent_keys ~ "Unlinked encounter",
+        duplicated(h$pat_enc_hash) | duplicated(h$pat_enc_hash,fromLast=TRUE) ~ "Ambiguous encounter linkage",
+        !h$source_sha256 %in% input_hash ~ "Unconfirmed extract vintage",
+        !h$loinc %in% c("1963-8","2028-9","1962-0") | !h$specimen %in% c("serum","plasma") |
+          !h$unit %in% "mmol/L" | !h$method %in% "independent chemistry" ~ "Unconfirmed independent chemistry",
+        !is.finite(value) | value<=0 | value>=65 ~ "Unusable value",
+        .default="Verified independent chemistry")
+      dispositions <- tibble(reason) |> count(reason,name="source_rows")
+      verified <- data$pat_enc_hash %in% h$pat_enc_hash[reason=="Verified independent chemistry"]
+    }
+  }
+  list(coverage=tibble(gas_pattern=data$gas_pattern,pooled=!is.na(data$serum_hco3),verified) |>
+         count(gas_pattern,pooled,verified,name="encounters"),sources=dispositions,
+       supplied=supplied,verified=sum(verified))
+}
+chem_file <- path(data_dir,"verified_serum_chemistry.csv")
+chemistry <- chemistry_audit(d,keys$pat_enc_hash,chem_file,fingerprint)
+save_table(chemistry$coverage,"bicarbonate_availability")
+save_table(chemistry$sources,"bicarbonate_provenance")
+day_offset <- function(value, index) {
+  if (inherits(value, "Date")) return(as.numeric(value - index))
+  if (is.numeric(value)) return(as.numeric(value))
+  stopifnot(is.character(value))
+  text <- trimws(value)
+  iso <- !is.na(text) & grepl("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", text)
+  parsed <- as.Date(rep(NA_character_, length(text)))
+  parsed[iso] <- as.Date(text[iso], format = "%Y-%m-%d")
+  as.numeric(parsed - index)
+}
+offsets <- lapply(date_map, function(field) {
+  if (field %in% names(d)) day_offset(d[[field]], d$encounter_date) else rep(NA_real_,nrow(d))
+})
+for (v in conditions) {
+  d[[paste0("longstanding_",v)]] <- ifelse(d[[v]]==0,0L,as.integer(offsets[[v]] <= -365))
+}
+weight_features <- c(demographics, paste0("longstanding_",conditions))
+d$key <- seq_len(nrow(d))
+views <- list(encounter=d)
+patients <- sort(unique(d$patient_id))
+patient_index <- match(d$patient_id, patients)
+patient_folds <- function(patient_ids) {
+  ids <- sort(unique(patient_ids))
+  stopifnot(length(ids) >= 7L)
+  set.seed(1234)
+  order_ids <- ids[sample.int(length(ids))]
+  mapping <- tibble(patient_id=ids, outer=rep(1:5,length.out=length(ids))[match(ids,order_ids)])
+  for (f in 1:5) {
+    train <- ids[mapping$outer != f]
+    set.seed(1234L + f)
+    permuted <- train[sample.int(length(train))]
+    mapping[[paste0("inner",f)]] <- rep(1:5,length.out=length(train))[match(ids,permuted)]
+    stopifnot(all(is.na(mapping[[paste0("inner",f)]]) == (mapping$outer == f)))
+  }
+  mapping
+}
+fold_map <- patient_folds(patients)
+outer <- fold_map$outer[patient_index]
+inner <- as.matrix(fold_map[patient_index,paste0("inner",1:5)])
+stopifnot(!anyNA(outer), !anyDuplicated(fold_map$patient_id), identical(fold_map$patient_id,patients),
+          all(vapply(1:5,function(f) all(is.na(inner[,f]) == (outer==f)),logical(1))))
+split_sha256 <- digest::digest(list(d$pat_enc_hash, fold_map),algo="sha256")
+save_table(tibble(outer, patient=d$patient_id) |> group_by(outer) |>
+  summarise(patients=n_distinct(patient),encounters=n(),.groups="drop"), "patient_folds")
+
+count_set <- function(section, group, ids, y=NULL) {
+  tibble(section, group, encounters=length(ids),patients=n_distinct(ids),
+         events=if (is.null(y)) NA_integer_ else sum(y))
+}
+flow <- bind_rows(count_set("cohort","Source",keys$patient_id),
+  lapply(c("Ambulatory","Other or missing setting","Age under 18 or unknown","Outside 2022 or unknown date"),
+         function(reason) count_set("excluded",reason,keys$patient_id[keys$eligibility==reason])),
+  count_set("cohort","Eligible",keys$patient_id[eligible]),count_set("cohort","Sampled",keys$patient_id[rows]),
+  count_set("excluded","Outside patient sample",keys$patient_id[eligible][!keys$patient_id[eligible] %in% selected]),
+  count_set("audit","Source flag missing or discordant",d$patient_id[discordant]),
+  count_set("cohort","Analysis",d$patient_id),
+  lapply(c("Neither","ABG","VBG","Both"),function(g) count_set("encounter_pattern",g,d$patient_id[d$gas_pattern==g])))
+stopifnot(sum(flow$encounters[flow$section=="excluded"])+nrow(d)==nrow(keys),
+          sum(flow$encounters[flow$section=="encounter_pattern"])==nrow(d))
+rm(keys)
+features <- unique(c(expanded,weight_features,pattern_fields,unname(gas_names),"serum_hco3"))
+save_table(tibble(window="encounter",feature=features,
+  role=case_when(features %in% demographics ~ "Demographic or setting",features %in% conditions ~ "Coded condition",
+                 features %in% routine ~ "Routine measurement",startsWith(features,"longstanding_") ~ "Prior history for IPW",
+                 features=="serum_hco3" ~ "Pooled chemistry for availability audit",.default="Gas or result availability"),
+  missing=vapply(d[features],function(x) sum(is.na(x)),integer(1))),"feature_manifest")
+timing <- lapply(names(date_map),function(v) {
+  day <- offsets[[v]]
+  measured <- if(v %in% conditions) d[[v]] %in% 1 else !is.na(d[[v]])
+  tibble(feature=v,source_day_field=date_map[[v]],field_present=date_map[[v]] %in% names(d),
+         observed=sum(measured),prior_day=sum(measured & day<0,na.rm=TRUE),
+         qualifying_day=sum(measured & day==0,na.rm=TRUE),later_day=sum(measured & day>0,na.rm=TRUE),
+         past_day60=sum(measured & day>60,na.rm=TRUE),unknown_day=sum(measured & is.na(day)))
+})
+save_table(bind_rows(timing),"measurement_timing")
+save_table(tibble(outcome=outcomes,
+  definition=c("v3 fractional captured death by day 60","Recorded invasive ventilation",
+               "Recorded noninvasive ventilation","Recorded hypercapnic respiratory failure composite including OHS"),
+  window=c("60 days from qualifying date",rep("Index encounter",3))),"outcome_manifest")
+death_audit <- d |> group_by(mortality_state,gas_pattern) |>
+  summarise(encounters=n(),expected_deaths=sum(death60),.groups="drop") |>
+  mutate(latest_eligible_day60=latest_eligible_day60,
+         calendar_opportunity_june2023=latest_eligible_day60<=as.Date("2023-06-01"),
+         calendar_opportunity_june2024=latest_eligible_day60<=as.Date("2024-06-01"))
+save_table(death_audit,"death_ascertainment")
+
+```
+
+
+```{r}
+#| label: ridge-prediction-and-scoring
+gas_vars <- unname(gas_names)
+gated <- gas_vars
+penalties <- 10^seq(0,-4,length.out=13)
+# Each recipe is estimated on the fitting patients, including inside the five tuning folds.
+recipe <- function(data, features) {
+  specs <- lapply(features, function(v) {
+    x <- data[[v]]
+    if (v %in% categorical) return(list(levels=sort(unique(as.character(x[!is.na(x)])))))
+    obs <- x[is.finite(x)]
+    mid <- if (length(obs)) median(obs) else 0
+    df <- if (v %in% gas_vars) 4L else if (v=="age_at_encounter") 3L else 1L
+    if (df > 1 && length(unique(obs)) > df) {
+      bounds <- range(obs)
+      knots <- unique(as.numeric(quantile(obs,(1:(df-1))/df,names=FALSE)))
+      knots <- knots[knots > bounds[1] & knots < bounds[2]]
+      return(list(mid=mid,knots=knots,bounds=bounds))
+    }
+    list(mid=mid)
+  })
+  names(specs) <- features
+  specs
+}
+design <- function(data, specs) {
+  parts <- lapply(names(specs),function(v) {
+    s <- specs[[v]]
+    x <- data[[v]]
+    if (!is.null(s$levels)) {
+      encoded <- match(as.character(x),s$levels,nomatch=0L)
+      block <- outer(encoded, 0:length(s$levels), "==") * 1
+    } else {
+      missing <- !is.finite(x)
+      x[missing] <- s$mid
+      block <- if (is.null(s$bounds)) matrix(x-s$mid,ncol=1) else
+        suppressWarnings(splines::ns(x, knots=s$knots,Boundary.knots=s$bounds))
+      if (v %in% gated) block[missing,] <- 0 else block <- cbind(block, as.numeric(missing))
+    }
+    colnames(block) <- paste(v,seq_len(ncol(block)),sep=".")
+    block
+  })
+  do.call(cbind,parts)
+}
+# Each encounter has unit mass. Fractional mortality divides that mass between the two labels.
+brier_loss <- function(y,p) (y-p)^2+y*(1-y)
+fit_ridge_path <- function(x,y) {
+  varying <- FALSE
+  for (j in seq_len(ncol(x))) {
+    if (any(x[,j]!=x[1L,j])) { varying <- TRUE; break }
+  }
+  if (!varying || all(y==y[1L])) return(list(model=NULL,prevalence=mean(y)))
+  if (ncol(x)==1L) x <- cbind(x,padding=0)
+  model <- glmnet(x,cbind(no_event=1-y,event=y),alpha=0,family="binomial",lambda=penalties,
+                  standardize=TRUE,thresh=1e-7)
+  if (length(model$lambda)!=length(penalties) || model$jerr!=0)
+    stop("Incomplete ridge penalty path")
+  list(model=model,prevalence=mean(y))
+}
+predict_ridge_path <- function(fit,x,lambda,type="response") {
+  if (is.null(fit$model)) {
+    value <- if(type=="link") qlogis(fit$prevalence) else fit$prevalence
+    return(matrix(value,nrow=nrow(x),ncol=length(lambda)))
+  }
+  if (ncol(x)==1L) x <- cbind(x,padding=0)
+  predict(fit$model,x,s=lambda,type=type)
+}
+fit_stage <- function(train,features,y) {
+  fold_sse <- matrix(0,5,length(penalties))
+  constant_inner <- 0L
+  for (fold in 1:5) {
+    inside <- train$fold!=fold
+    s <- recipe(train[inside,],features)
+    fitted <- fit_ridge_path(design(train[inside,],s),train[[y]][inside])
+    constant_inner <- constant_inner+as.integer(is.null(fitted$model))
+    p <- predict_ridge_path(fitted,design(train[!inside,],s),penalties)
+    fold_sse[fold,] <- colSums(brier_loss(train[[y]][!inside],p))
+  }
+  selected <- penalties[which.min(colSums(fold_sse))]
+  s <- recipe(train,features)
+  list(path=fit_ridge_path(design(train,s),train[[y]]),s=s,lambda=selected,constant_inner=constant_inner)
+}
+predict_stage <- function(fit,data,type="response") {
+  as.numeric(predict_ridge_path(fit$path,design(data,fit$s),fit$lambda,type))
+}
+measures <- function(y,p) {
+  p_log <- pmax(1e-12,pmin(1-1e-12,p))
+  n1 <- sum(y)
+  n0 <- sum(1-y)
+  o <- order(p,decreasing=TRUE)
+  ends <- cumsum(rle(p[o])$lengths)
+  tp <- cumsum(y[o])[ends]
+  fp <- cumsum(1-y[o])[ends]
+  auc <- if(n1>0 && n0>0) sum(diff(c(0,fp))*(tp+c(0,head(tp,-1)))/2)/(n1*n0) else NA_real_
+  ap <- if(n1>0) sum(diff(c(0,tp))/n1 * tp/ends) else NA_real_
+  eta <- qlogis(p_log)
+  cal <- function(formula) {
+    fit <- suppressWarnings(glm(formula,family=quasibinomial()))
+    if (!fit$converged || isTRUE(fit$boundary)) return(rep(NA_real_,length(coef(fit))))
+    unname(coef(fit))
+  }
+  tibble(n=length(y),events=n1,prevalence=mean(y), brier=mean(brier_loss(y,p)),
+         log_loss=-mean(y*log(p_log)+(1-y)*log1p(-p_log)),
+         calibration_intercept=if(n1 && n0) cal(y~1+offset(eta))[1] else NA_real_,
+         calibration_slope=if(n1 && n0 && sd(eta)>1e-8) cal(y~eta)[2] else NA_real_,
+         auroc=auc,auprc_average_precision=ap)
+}
+```
+
+
+```{r}
+#| label: conditional-risk-curves
+# Keep the reference population fixed over a common grid shared by three baseline-risk strata.
+curve_target <- function(result,gas) {
+  test <- result$test
+  pre <- result$ps$before
+  groups <- ntile(pre,3)
+  ranges <- lapply(split(test[[gas]],groups),quantile,probs=c(.02,.98),names=FALSE)
+  lo <- ceiling(max(vapply(ranges,min,numeric(1))))
+  hi <- floor(min(vapply(ranges,max,numeric(1))))
+  if (hi<=lo) return(NULL)
+  grid <- seq(lo,hi,length.out=min(31,hi-lo+1))
+  # Retain grid points with at least five measured results within 5 mmHg in each risk stratum.
+  support <- vapply(grid,function(x) min(tapply(abs(test[[gas]]-x)<=5,groups,sum)),integer(1))
+  runs <- rle(support>=5)
+  widths <- ifelse(runs$values,runs$lengths,0L)
+  if (max(widths)<3) return(NULL)
+  best <- which.max(widths)
+  end <- cumsum(runs$lengths)[best]
+  supported <- seq.int(end-widths[best]+1,end)
+  at <- vapply(quantile(pre,c(.1,.5,.9)),function(q) which.min(abs(pre-q)),integer(1))
+  list(grid=grid[supported],support=support[supported],profiles=unname(at))
+}
+```
+
+```{r}
+#| label: register-cv-models
+# Registry rows identify the population before any fitting or resampling.
+make_registry <- function(views) {
+  targets <- list()
+  for (y in outcomes) for (modality in names(gas_names)) {
+    data <- views$encounter
+    gas <- gas_names[[modality]]
+    flag <- paste0("has_",tolower(modality))
+    prefix <- paste(modality,y,sep="/")
+    known <- !is.na(data[[y]])
+    checked <- data[[flag]] %in% 1L
+    stopifnot(all(checked==!is.na(data[[gas]])))
+    targets[[paste0(prefix,"/recorded_result")]] <- list(window="encounter",y=y,
+      rows=which(known & !is.na(data[[flag]])),gas=gas,
+      stages=list(before=expanded,after=c(expanded,flag)),pairs=list(receipt=c("before","after")))
+    targets[[paste0(prefix,"/expanded")]] <- list(window="encounter",y=y,
+      rows=which(known & checked),gas=gas,
+      stages=list(before=expanded,after=c(expanded,gas)),pairs=list(numeric=c("before","after")))
+  }
+  targets
+}
+compile_models <- function(targets,views) {
+  # Identical outcome, rows, features and tuning loss yield one fit and one set of predictions.
+  models <- list()
+  for (name in names(targets)) {
+    spec <- targets[[name]]
+    population <- digest::digest(spec$rows,algo="xxhash64")
+    ids <- vapply(names(spec$stages),function(stage) {
+      digest::digest(list(spec$window,spec$y,population,spec$stages[[stage]]),
+                     algo="xxhash64")
+    },character(1))
+    for (stage in names(ids)) {
+      id <- ids[[stage]]
+      if (is.null(models[[id]])) models[[id]] <- list(window=spec$window,y=spec$y,rows=spec$rows,
+        features=spec$stages[[stage]],propensity=FALSE)
+    }
+    targets[[name]]$models <- ids
+  }
+  propensity <- list()
+  for (y in outcomes) {
+    window <- "encounter"
+    view <- views[[window]]
+    rows <- which(!is.na(view[[y]]))
+    ids <- setNames(character(length(gas_names)),names(gas_names))
+    for (g in names(ids)) {
+      flag <- paste0("has_",tolower(g))
+      id <- digest::digest(list(window,rows,flag,"IPW"),algo="xxhash64")
+      if (is.null(models[[id]])) models[[id]] <- list(window=window,y=flag,rows=rows,
+        features=weight_features,propensity=TRUE)
+      ids[g] <- id
+    }
+    propensity[[y]] <- list(window=window,rows=rows,models=ids)
+  }
+  list(targets=targets,models=models,propensity=propensity)
+}
+score_change <- function(y, before, after, weights=rep(1,length(y))) {
+  stopifnot(length(y)==length(before),length(y)==length(after),length(y)==length(weights),
+            all(is.finite(y) & y>=0 & y<=1),all(is.finite(before) & before>=0 & before<=1),
+            all(is.finite(after) & after>=0 & after<=1),all(is.finite(weights) & weights>=0),sum(weights)>0)
+  avg <- function(x) sum(weights*x)/sum(weights)
+  a <- avg(brier_loss(y,before))
+  b <- avg(brier_loss(y,after))
+  change <- after-before
+  tibble(brier_before=a,brier_after=b,gain=a-b,relative_brier_reduction_pct=if(a>0) 100*(a-b)/a else NA_real_,
+         before=avg(before),after=avg(after),mean_update_pp=100*avg(change),
+         mean_absolute_pp=100*avg(abs(change)),rms_pp=100*sqrt(avg(change^2)),
+         proportion_5pp=avg(abs(change)>=.05),proportion_10pp=avg(abs(change)>=.10))
+}
+modality_partition <- function(y, p, frequency) {
+  measured <- p$measured
+  stopifnot(!anyNA(measured),!anyDuplicated(measured),length(measured)==length(p$pre_value),
+            length(measured)==length(p$post_value))
+  checked <- p$checked
+  checked[measured] <- p$pre_value
+  post <- checked
+  post[measured] <- p$post_value
+  parts <- bind_rows(checked=score_change(y,p$routine,checked,frequency),
+                     value=score_change(y,checked,post,frequency),
+                     total=score_change(y,p$routine,post,frequency),.id="contrast")
+  fraction <- sum(frequency[measured])/sum(frequency)
+  conditional <- score_change(y[measured],p$pre_value,p$post_value,frequency[measured])
+  stopifnot(abs(parts$gain[1]+parts$gain[2]-parts$gain[3])<1e-10,
+            abs(parts$gain[2]-fraction*conditional$gain)<1e-10,
+            abs(parts$mean_absolute_pp[2]-fraction*conditional$mean_absolute_pp)<1e-10)
+  mutate(parts,n=sum(frequency),events=sum(frequency*y),checked_fraction=fraction,
+         conditional_value_gain=conditional$gain)
+}
+fit_cv_model <- function(spec, frequency, retain_fits) {
+  rows <- spec$rows
+  view <- views[[spec$window]]
+  y <- view[[spec$y]][rows]
+  folds <- outer[rows]
+  freq <- frequency[rows]
+  pred <- rep(NA_real_,length(rows))
+  fits <- vector("list",5)
+  lambdas <- caps <- rep(NA_real_,5)
+  constant_inner <- constant_outer <- integer(5)
+  fail <- function(reason) list(ok=FALSE,reason=reason)
+  if (!length(rows)) return(fail("No eligible encounters"))
+  if (any(tabulate(folds[freq>0],nbins=5L)==0L)) return(fail("An outer fold has no eligible patients"))
+  columns <- unique(c(spec$features,spec$y))
+  for (f in 1:5) {
+    assessment <- which(folds==f)
+    # A recording label is required only for training its own propensity model.
+    known_training <- folds!=f & !is.na(y)
+    training <- rep.int(rows[known_training],freq[known_training])
+    train <- view[training,columns,drop=FALSE]
+    train$fold <- inner[training,f]
+    unsupported <- vapply(1:5,function(i) {
+      yy <- train[[spec$y]][train$fold!=i]
+      min(sum(yy),sum(1-yy)) < 2
+    },logical(1))
+    if (anyNA(train$fold) || any(tabulate(train$fold,5L)==0L) || any(unsupported))
+      return(fail("Insufficient inner-fold event mass or patients"))
+    fit <- fit_stage(train,spec$features,spec$y)
+    constant_inner[f] <- fit$constant_inner
+    constant_outer[f] <- as.integer(is.null(fit$path$model))
+    pred[assessment] <- predict_stage(fit,view[rows[assessment],columns,drop=FALSE])
+    lambdas[f] <- fit$lambda
+    if (retain_fits) fits[[f]] <- fit
+    if (spec$propensity) {
+      prob <- predict_stage(fit,train[train[[spec$y]]==1,,drop=FALSE])
+      caps[f] <- unname(quantile(1/prob,.99,names=FALSE))
+    }
+  }
+  stopifnot(all(is.finite(pred) & pred>=0 & pred<=1),sum(tabulate(folds,5L))==length(rows))
+  list(ok=TRUE,p=pred,fits=fits,lambda=lambdas,cap=caps,constant_inner=constant_inner,
+       constant_outer=constant_outer,reason=if(any(constant_outer+constant_inner>0))
+         "Scored with training-prevalence fallback" else "All outer folds scored")
+}
+curve_prediction <- function(fits,test,gas,rows,target) {
+  # Fix the original reference cohort, grid and profile encounters for every refit.
+  parts <- lapply(1:5,function(f) {
+    ix <- which(outer[rows]==f)
+    data <- test[ix,,drop=FALSE]
+    eta <- predict_stage(fits$before[[f]],data,type="link")
+    data[[gas]] <- target$grid[1]
+    anchor <- predict_stage(fits$after[[f]],data,type="link")
+    profile <- data[rep(1L,length(target$grid)),,drop=FALSE]
+    profile[[gas]] <- target$grid
+    shift <- predict_stage(fits$after[[f]],profile,type="link")
+    shift <- shift-shift[1]
+    pre <- mean(plogis(eta))
+    post <- vapply(shift,function(z) mean(plogis(anchor+z)),numeric(1))
+    standard <- tibble(co2=target$grid,profile="Standardized",pre,post,log_lr=NA_real_,weight=length(ix))
+    personals <- lapply(seq_along(target$profiles),function(i) {
+      j <- match(target$profiles[i],ix)
+      if (is.na(j)) return(NULL)
+      tibble(co2=target$grid,profile=c("Low","Middle","High")[i],pre=plogis(eta[j]),
+             post=plogis(anchor[j]+shift),log_lr=anchor[j]+shift-eta[j],weight=1L)
+    })
+    bind_rows(standard,bind_rows(personals))
+  })
+  bind_rows(parts) |> group_by(co2,profile) |>
+    summarise(across(c(pre,post,log_lr),function(x) weighted.mean(x,weight)),.groups="drop") |>
+    mutate(change_pp=100*(post-pre),support=target$support[match(co2,target$grid)])
+}
+```
+
+```{r}
+#| label: evaluate-patient-samples
+evaluate_draw <- function(draw,plan,fixed_curves=list()) {
+  point <- draw==0L
+  if (point) {
+    frequency <- rep.int(1L,nrow(d))
+  } else {
+    set.seed(1234L+1000L+draw)
+    frequency <- tabulate(sample.int(length(patients),length(patients),replace=TRUE),length(patients))[patient_index]
+  }
+  curve_names <- if (point) mortality_value_names else if (draw<=band_draws) names(fixed_curves) else character()
+  kept_models <- unlist(lapply(plan$targets[curve_names],function(s) s$models),use.names=FALSE)
+  predictions <- lapply(names(plan$models),function(id) fit_cv_model(plan$models[[id]],frequency,id %in% kept_models))
+  names(predictions) <- names(plan$models)
+  scalar <- performance <- registry <- calibration <- observed <- curves <- curve_targets <- list()
+  balance <- diagnosis <- list()
+  summarize_pair <- function(rows,y,a,b,extra=rep(1,length(rows))) {
+    multiplicity <- frequency[rows]
+    bind_cols(tibble(n=sum(multiplicity),events=sum(multiplicity*y)),
+              score_change(y,a,b,multiplicity*extra))
+  }
+  for (name in names(plan$targets)) {
+    spec <- plan$targets[[name]]
+    rows <- spec$rows
+    data <- views[[spec$window]]
+    y <- data[[spec$y]][rows]
+    models <- predictions[spec$models]
+    names(models) <- names(spec$models)
+    failed <- !vapply(models,function(m) m$ok,logical(1))
+    detail <- paste(unique(vapply(if(any(failed)) models[failed] else models,function(m) m$reason,character(1))),collapse=". ")
+    registry[[name]] <- tibble(target=name,outcome=spec$y,window=spec$window,status=if(any(failed)) "BLOCKED" else "PASS",
+      detail=detail,n=sum(frequency[rows]),events=sum(frequency[rows]*y),patients=n_distinct(patient_index[rows[frequency[rows]>0]]))
+    if (any(failed)) next
+    ps <- lapply(models,function(m) m$p)
+    summary <- bind_rows(lapply(spec$pairs,function(ab) summarize_pair(rows,y,ps[[ab[1]]],ps[[ab[2]]])),.id="contrast")
+    scalar[[name]] <- summary
+    if (point) {
+      performance[[name]] <- bind_rows(lapply(ps,function(p) measures(y,p)),.id="stage")
+      if (name %in% primary_value_names) {
+        observed[[name]] <- tibble(risk_group=ntile(ps$before,3),pre=ps$before,post=ps$after,y) |>
+          group_by(risk_group) |> summarise(n=n(),events=sum(y),signed_pp=100*mean(post-pre),
+          abs_pp=100*mean(abs(post-pre)),rms_pp=100*sqrt(mean((post-pre)^2)),pre=mean(pre),post=mean(post),.groups="drop")
+        calibration[[name]] <- bind_rows(lapply(ps,function(p) tibble(bin=ntile(p,10),risk=p,y) |>
+          group_by(bin) |> summarise(n=n(),mean_prediction=mean(risk),observed=mean(y),.groups="drop")),.id="stage")
+      }
+    }
+    if (name %in% curve_names) {
+      test <- data[rows,spec$stages$after,drop=FALSE]
+      ct <- if(point) curve_target(list(test=test,ps=ps),spec$gas) else fixed_curves[[name]]
+      if (!is.null(ct)) {
+        curves[[name]] <- curve_prediction(lapply(models,function(m) m$fits),test,spec$gas,rows,ct)
+        if (point && spec$y=="death60") curve_targets[[name]] <- ct
+      }
+    }
+  }
+  for (yname in outcomes) for (g in names(gas_names)) {
+    key <- paste(g,yname,sep="/")
+    checked <- plan$targets[[paste0(key,"/recorded_result")]]
+    value <- plan$targets[[paste0(key,"/expanded")]]
+    data <- views[[value$window]]
+    y <- data[[yname]]
+    cm <- predictions[checked$models]
+    vm <- predictions[value$models]
+    partition_ok <- all(vapply(c(cm,vm),function(m) m$ok,logical(1)))
+    registry[[paste0(key,"/partition")]] <- tibble(target=paste0(key,"/partition"),outcome=yname,window=value$window,
+      status=if(partition_ok) "PASS" else "BLOCKED",detail=if(partition_ok) "Paired Checked and Value fits" else "Component fit unavailable",
+      n=sum(frequency[checked$rows]),events=sum(frequency[checked$rows]*y[checked$rows]),
+      patients=n_distinct(patient_index[checked$rows[frequency[checked$rows]>0]]))
+    if (partition_ok) {
+      ix <- match(value$rows,checked$rows)
+      stopifnot(!anyNA(ix),!anyDuplicated(ix))
+      parts <- modality_partition(y[checked$rows],list(measured=ix,routine=cm[[1]]$p,checked=cm[[2]]$p,
+        pre_value=vm[[1]]$p,post_value=vm[[2]]$p),frequency[checked$rows])
+      stopifnot(abs(parts$conditional_value_gain[1]-scalar[[paste0(key,"/expanded")]]$gain)<1e-10)
+      scalar[[paste0(key,"/partition")]] <- parts
+    }
+    weight_spec <- plan$propensity[[yname]]
+    pm <- predictions[weight_spec$models]
+    names(pm) <- names(weight_spec$models)
+    reason <- NULL
+    models_ok <- all(vapply(c(pm,vm),function(m) m$ok,logical(1)))
+    if (!models_ok) reason <- "Insufficient outcome or recording-model support"
+    wr <- weight_spec$rows
+    target <- measured <- integer()
+    if (models_ok) {
+      supported <- (pm$ABG$p >= .05 & pm$VBG$p >= .05)
+      target <- wr[supported]
+      measured <- intersect(value$rows,target)
+      if (!length(measured) || sum(frequency[measured])==0) reason <- "No measured encounters on shared support"
+    }
+    wt_key <- paste0(key,"/ipw")
+    registry[[wt_key]] <- tibble(target=wt_key,outcome=yname,window=value$window,
+      status=if(is.null(reason)) "PASS" else "BLOCKED",detail=if(is.null(reason)) "Shared recording-probability support" else reason,
+      patients=n_distinct(patient_index[measured[frequency[measured]>0]]),n=sum(frequency[measured]),events=sum(frequency[measured]*y[measured]))
+    if (!is.null(reason)) next
+    vi <- match(measured,value$rows)
+    pi <- match(measured,wr)
+    w <- 1/pm[[g]]$p[pi]
+    clipped <- pmin(w,pm[[g]]$cap[outer[measured]])
+    stopifnot(all(is.finite(c(w,clipped))),all(w>=1),all(w<=20+1e-12))
+    ws <- list(on_support=rep(1,length(w)),ipw=w,capped=clipped)
+    scalar[[wt_key]] <- bind_rows(lapply(ws,function(weight) {
+      summarize_pair(measured,y[measured],vm[[1]]$p[vi],vm[[2]]$p[vi],weight)
+    }),.id="contrast")
+    if (point) {
+      diagnosis[[wt_key]] <- tibble(eligible=length(wr),supported=length(target),measured=length(measured),
+        target_fraction=length(target)/length(wr),ess=sum(w)^2/sum(w^2),capped_ess=sum(clipped)^2/sum(clipped^2),
+        minimum_propensity=min(1/w),max_weight=max(w),p99_weight=unname(quantile(w,.99)),fraction_capped=mean(clipped<w))
+      balance[[wt_key]] <- weight_balance(data,target,measured,ws)
+    }
+  }
+  fitspecs <- if(point) bind_rows(lapply(names(plan$models),function(id) {
+    m <- plan$models[[id]]
+    if(!predictions[[id]]$ok) return(NULL)
+    tibble(model=id,window=m$window,outcome=m$y,features=paste(m$features,collapse=", "),outer_fold=1:5,
+           lambda=predictions[[id]]$lambda,weight_cap=predictions[[id]]$cap,
+           intercept_only_inner=predictions[[id]]$constant_inner,intercept_only_outer=predictions[[id]]$constant_outer)
+  })) else NULL
+  # Keep a machine-readable schema even when every row of an optional analysis is unsupported.
+  empty_score <- bind_cols(tibble(target=character(),contrast=character(),n=integer(),events=integer()),
+                           score_change(0L,.5,.5)[0,])
+  empty_diag <- tibble(target=character(),eligible=integer(),supported=integer(),measured=integer(),
+                       target_fraction=double(),ess=double(),capped_ess=double(),minimum_propensity=double(),
+                       max_weight=double(),p99_weight=double(),fraction_capped=double())
+  list(scalar=bind_rows(empty_score,bind_rows(scalar,.id="target")),registry=bind_rows(registry),
+       curve=bind_rows(tibble(target=character(),co2=double(),profile=character()),bind_rows(curves,.id="target")),
+       fixed=curve_targets,performance=bind_rows(tibble(target=character(),stage=character()),bind_rows(performance,.id="target")),
+       calibration=bind_rows(tibble(target=character(),stage=character()),bind_rows(calibration,.id="target")),
+       observed=bind_rows(tibble(target=character()),bind_rows(observed,.id="target")),
+       diagnostics=bind_rows(empty_diag,bind_rows(diagnosis,.id="target")),
+       balance=bind_rows(tibble(target=character(),feature=character(),smd=double()),bind_rows(balance,.id="target")),
+       fitspecs=bind_rows(tibble(model=character(),outer_fold=integer(),lambda=double()),fitspecs))
+}
+weight_balance <- function(data,target,measured,weights) {
+  # Standardize each difference by the common target SD; expand all factor levels and indicators.
+  mi <- match(measured,target)
+  bind_rows(lapply(weight_features,function(v) {
+    raw <- data[[v]][target]
+    columns <- if (v %in% categorical) {
+      level <- ifelse(is.na(raw),"Missing",as.character(raw))
+      setNames(lapply(sort(unique(level)),function(x) as.numeric(level==x)),sort(unique(level)))
+    } else list(value=as.numeric(raw),missing=as.numeric(is.na(raw)))
+    bind_rows(lapply(names(columns),function(label) {
+      x <- columns[[label]]
+      if (all(is.na(x))) return(NULL)
+      center <- mean(x,na.rm=TRUE)
+      spread <- sd(x,na.rm=TRUE)
+      bind_rows(lapply(weights,function(w) {
+        observed <- weighted.mean(x[mi],w,na.rm=TRUE)
+        tibble(feature=v,level=label,reference_mean=center,measured_mean=observed,
+          smd=if(is.finite(spread) && spread>0) (observed-center)/spread else if(isTRUE(all.equal(observed,center))) 0 else NA_real_)
+      }),.id="weighting")
+    }))
+  }))
+}
+```
+
+```{r}
+#| label: cross-validate-and-refit
+targets <- make_registry(views)
+plan <- compile_models(targets,views)
+lead_targets <- unlist(lapply(outcomes,function(y) unlist(lapply(names(gas_names),function(g)
+  paste(g,y,c("recorded_result","expanded"),sep="/")))),use.names=FALSE)
+primary_value_names <- lead_targets[endsWith(lead_targets,"/expanded")]
+mortality_value_names <- paste(names(gas_names),"death60","expanded",sep="/")
+draws <- if (mode=="full") 499L else 20L
+band_draws <- if (mode=="full") 199L else 20L
+workers <- as.integer(Sys.getenv("ABG_REFIT_WORKERS","1"))
+stopifnot(length(workers)==1L,is.finite(workers),workers>=1L)
+workbook_file <- path_ext_set(knitr::current_input(dir=TRUE),"qmd")
+source_sha <- digest::digest(file=workbook_file,algo="sha256",serialize=FALSE)
+chem_sha <- if (file_exists(chem_file)) digest::digest(file=chem_file,algo="sha256",serialize=FALSE) else "absent"
+versions <- vapply(c("glmnet","dplyr","haven","ggplot2","knitr","fs","readr","lubridate","splines","Matrix"),
+                   function(p) as.character(packageVersion(p)),character(1))
+identity_hash <- digest::digest(list(source_sha,fingerprint,mortality_sha,chem_sha,split_sha256,mode,fraction,R.version.string,
+                                     versions,draws,band_draws),algo="sha256")
+checkpoint <- path(Sys.getenv("ABG_CHECKPOINT_ROOT",path(dirname(output),".cv-checkpoints")),identity_hash)
+dir_create(checkpoint)
+note <- function(msg) cat(format(Sys.time(),"%Y-%m-%d %H:%M:%S %Z"),msg,"\n",file=stderr())
+draw_file <- function(i) path(checkpoint,sprintf("draw-%03d.rds",i))
+read_draw <- function(i) {
+  receipt <- readRDS(draw_file(i))
+  stopifnot(identical(receipt$identity,identity_hash),identical(receipt$draw,as.integer(i)),
+            is.data.frame(receipt$result$scalar),!anyDuplicated(receipt$result$scalar[c("target","contrast")]))
+  receipt
+}
+run_draw <- function(i,fixed) {
+  if (file_exists(draw_file(i))) {
+    invisible(read_draw(i))
+    return(TRUE)
+  }
+  start <- proc.time()[["elapsed"]]
+  result <- evaluate_draw(i,plan,fixed)
+  receipt <- list(identity=identity_hash,draw=as.integer(i),seconds=proc.time()[["elapsed"]]-start,result=result)
+  tmp <- tempfile("writing-",tmpdir=checkpoint)
+  on.exit(unlink(tmp),add=TRUE)
+  saveRDS(receipt,tmp,compress=FALSE)
+  stopifnot(file.rename(tmp,draw_file(i)))
+  note(sprintf("completed draw %d of %d in %.1f seconds",i,draws,receipt$seconds))
+  TRUE
+}
+note(paste("Cross-validated analyses in",checkpoint))
+invisible(run_draw(0L,list()))
+point <- read_draw(0L)$result
+# Publish no patient keys. Checkpoints and fixed profile row indices stay in private scratch.
+write_aggregate <- function(x,name) readr::write_csv(x,path(output,paste0(name,".csv")),na="",num_threads=1)
+write_aggregate(point$scalar,"point_estimates")
+write_aggregate(point$registry,"validation_status")
+tasks <- seq_len(draws)
+for (batch in split(tasks,ceiling(tasks/workers))) {
+  done <- if(workers==1L) lapply(batch,run_draw,fixed=point$fixed) else
+    parallel::mclapply(batch,run_draw,fixed=point$fixed,mc.cores=min(length(batch),workers),mc.set.seed=FALSE)
+  stopifnot("A refit worker failed; completed draws are recoverable"=all(vapply(done,identical,logical(1),TRUE)))
+}
+receipts <- lapply(tasks,read_draw)
+draw_timings <- tibble(draw=tasks,seconds=vapply(receipts,function(r) r$seconds,numeric(1)))
+write_aggregate(draw_timings,"bootstrap_refit_timing")
+refit_status <- bind_rows(lapply(receipts,function(r) mutate(r$result$registry,draw=r$draw))) |>
+  count(target,status,detail,name="draws")
+write_aggregate(refit_status,"bootstrap_validation")
+scalar_samples <- bind_rows(lapply(receipts,function(r) r$result$scalar))
+metric_names <- c("gain","relative_brier_reduction_pct","mean_absolute_pp","mean_update_pp","rms_pp","proportion_5pp","proportion_10pp")
+intervals <- function(x,n_expected,p) {
+  if (mode!="full" || length(x)!=n_expected || any(!is.finite(x))) return(NA_real_)
+  unname(quantile(x,p,names=FALSE))
+}
+bounds <- scalar_samples |> group_by(target,contrast) |>
+  summarise(valid_draws=n(),across(all_of(metric_names), list(valid=function(x) sum(is.finite(x)),lo=function(x) intervals(x,draws,.025),
+              hi=function(x) intervals(x,draws,.975))),.groups="drop")
+information <- point$scalar |> left_join(bounds,by=c("target","contrast"),relationship="one-to-one") |>
+  rename(lower=gain_lo,upper=gain_hi,relative_pct_lower=relative_brier_reduction_pct_lo,
+    relative_pct_upper=relative_brier_reduction_pct_hi,absolute_pp_lower=mean_absolute_pp_lo,
+    absolute_pp_upper=mean_absolute_pp_hi) |>
+  mutate(refits_requested=draws)
+interval_status <- function(valid, expected, mode) {
+  case_when(is.na(valid) | valid!=expected ~ "Incomplete refits",
+            mode=="pilot" ~ "Pilot point only",.default="PASS")
+}
+interval_receipt <- information |>
+  select(target,contrast,ends_with("_valid")) |>
+  tidyr::pivot_longer(ends_with("_valid"),names_to="metric",names_pattern="(.*)_valid$",values_to="valid") |>
+  mutate(valid=coalesce(valid,0L),expected=draws,interval_status=interval_status(valid,expected,mode))
+write_aggregate(interval_receipt,"interval_status")
+interval_summary <- interval_receipt |> group_by(target) |>
+  summarise(minimum_valid=min(valid),refit_status=if(any(interval_status=="Incomplete refits")) "Incomplete refits"
+    else first(interval_status),.groups="drop")
+validation <- point$registry |> mutate(point_status=status) |>
+  left_join(interval_summary,by="target",relationship="one-to-one") |>
+  mutate(refit_status=coalesce(refit_status,"Point unavailable"),expected_draws=draws)
+cal <- point$calibration
+curve_data <- point$curve
+if (nrow(curve_data)) {
+  curve_samples <- bind_rows(lapply(receipts[seq_len(band_draws)],function(r) r$result$curve))
+  curve_metrics <- c("pre","post","change_pp","log_lr")
+  if (nrow(curve_samples)) {
+    cb <- curve_samples |> group_by(target,co2,profile) |> summarise(refits=n(),across(all_of(curve_metrics),
+      list(low=function(x) intervals(x,band_draws,.025),high=function(x) intervals(x,band_draws,.975))),.groups="drop")
+    curve_data <- left_join(curve_data,cb,by=c("target","co2","profile"),relationship="one-to-one")
+  } else {
+    curve_data$refits <- NA_integer_
+    for (m in curve_metrics) for (lim in c("low","high")) curve_data[[paste(m,lim,sep="_")]] <- NA_real_
+  }
+  curve_data <- mutate(curve_data,conditional_lr=exp(log_lr),conditional_lr_low=exp(log_lr_low),
+                       conditional_lr_high=exp(log_lr_high))
+}
+curve_registry <- bind_rows(lapply(mortality_value_names,function(name) {
+  subset <- curve_data[curve_data$target %in% name,,drop=FALSE]
+  needs_bands <- grepl("/death60/",name)
+  detail <- if (!nrow(subset)) "Insufficient common gas support or unavailable fit" else if (
+    needs_bands && (anyNA(subset$refits) || any(subset$refits!=band_draws))) "Incomplete curve refits" else
+      if(needs_bands) "Fixed reference population and profiles" else "Point estimates over common support"
+  tibble(target=paste0(name,"/curves"),status=if(startsWith(detail,"Insufficient") || startsWith(detail,"Incomplete")) "BLOCKED" else "PASS",detail)
+}))
+validation <- bind_rows(validation,curve_registry)
+write_aggregate(validation,"validation_status")
+write_aggregate(information,"information_decomposition")
+write_aggregate(point$performance,"model_performance")
+model_map <- bind_rows(lapply(names(plan$targets),function(k) tibble(target=k,stage=names(plan$targets[[k]]$models),
+  model=unname(plan$targets[[k]]$models))),lapply(names(plan$propensity),function(y)
+    tibble(target=paste0("recording/",y),stage=names(plan$propensity[[y]]$models),model=unname(plan$propensity[[y]]$models))))
+write_aggregate(left_join(model_map,point$fitspecs,by="model",relationship="many-to-many"),"model_registry")
+write_aggregate(curve_data,"probability_and_conditional_lr_curves")
+write_aggregate(point$observed,"probability_update_by_risk")
+write_aggregate(cal,"calibration")
+write_aggregate(point$balance,"ipw_balance")
+write_aggregate(point$diagnostics,"ipw_diagnostics")
+ipw <- validation |> filter(endsWith(target,"/ipw")) |>
+  left_join(filter(information,endsWith(target,"/ipw")),by=c("target","n","events"),relationship="one-to-many")
+write_aggregate(ipw,"ipw_value")
+partitions <- filter(information,endsWith(target,"/partition"))
+write_aggregate(partitions,"modality_stage_gains")
+lead <- validation |> filter(target %in% lead_targets) |>
+  left_join(filter(information,target %in% lead_targets),by=c("target","n","events"),relationship="one-to-one") |>
+  mutate(modality=sub("/.*","",target),comparison=if_else(endsWith(target,"/recorded_result"),"recorded_result","numerical_value")) |>
+  rename(brier_gain=gain,brier_gain_lower=lower,brier_gain_upper=upper,mean_absolute_update_pp=mean_absolute_pp,
+         before_risk=before,after_risk=after,mean_signed_update_pp=mean_update_pp)
+flow_scores <- bind_rows(lapply(lead_targets,function(k) {
+  s <- targets[[k]]
+  count_set("scoring",k,d$patient_id[s$rows],d[[s$y]][s$rows])
+}))
+stopifnot(nrow(lead)==16L,!anyDuplicated(lead$target),n_distinct(ipw$target)==8L,
+          all(lead$n == flow_scores$encounters[match(lead$target,flow_scores$group)]),
+          all(lead$events == flow_scores$events[match(lead$target,flow_scores$group)]))
+flow <- bind_rows(flow,flow_scores)
+write_aggregate(flow,"inclusion_flow")
+write_aggregate(lead,"independent_gas_information")
+write_aggregate(lead |> select(target,outcome,modality,comparison,n,events,brier_before,brier_after,brier_gain,brier_gain_lower,brier_gain_upper,mean_absolute_update_pp,status,refit_status),"four_outcome_summary")
+rm(receipts,scalar_samples)
+```
+
+**`r source_kind` · `r format(100*fraction,trim=TRUE)`% patient sample.** **Checked** adds whether the extract contains a numerical result. **PCO~2~ Value** adds the number among encounters with that gas. All four outcomes use the encounter window for routine information and gas results. Measurements with uncertain dates contribute when a value exists. Each comparison uses one gas. The extract records numerical-result availability. Ordering and within-encounter sequence are unobserved.
+
+```{r}
+#| label: fig-independent-gas-information
+#| fig-width: 6.7
+#| fig-height: 4.75
+#| fig-pos: H
+#| fig-cap: "ABG and VBG estimates are shown together for each outcome. Checked uses encounters with classifiable status. PCO~2~ Value uses the measured population for that gas. Full-run bars show 95% patient-bootstrap refit intervals. An open interval annotation gives the usable/requested draw count when limits are unavailable. The pilot shows points alone. Positive Brier reduction indicates greater accuracy."
+#| fig-alt: "Each outcome has two rows, Checked and PCO2 Value. On each row an ABG circle and a VBG triangle appear together in the Brier error reduction and mean absolute risk change panels."
+outcome_labels <- c(death60 = "60-day captured mortality", imv_proc = "Invasive ventilation",
+                    niv_proc = "Noninvasive ventilation", hypercap_resp_failure = "Coded hypercapnic RF")
+theme_set(theme_minimal(base_size=10)+theme(panel.grid.minor=element_blank(),legend.position="bottom"))
+save_plot <- function(p, name, width=7, height=4) {
+  ggsave(path(output,paste0(name,".pdf")),p,width=width,height=height,units="in",dpi=300)
+}
+order_gas_comparisons <- function(lead, outcome_labels) {
+  comparisons <- c("recorded_result","numerical_value")
+  modalities <- c("ABG","VBG")
+  stopifnot(nrow(lead) == length(outcome_labels) * length(comparisons) * length(modalities),
+            !anyDuplicated(lead[c("outcome","comparison","modality")]),
+            all(lead$outcome %in% names(outcome_labels)), all(lead$comparison %in% comparisons),
+            all(lead$modality %in% modalities))
+  arrange(lead, match(outcome,names(outcome_labels)), match(comparison,comparisons), match(modality,modalities))
+}
+display_pairs <- order_gas_comparisons(lead, outcome_labels)
+plot_independent_information <- function(display_pairs, outcome_labels, run_mode) {
+  prepared <- display_pairs |>
+    mutate(outcome = factor(outcome, levels = names(outcome_labels),
+                            labels = stringr::str_wrap(unname(outcome_labels), width = 17)),
+           # Keep symbols, interval ends and missing-result labels on the same gas-specific subrow.
+           row = if_else(comparison == "recorded_result", 2, 1) + if_else(modality == "ABG", .17, -.17))
+  data <- bind_rows(
+    prepared |> transmute(outcome, modality, comparison, row, metric = "Brier error reduction\n(%)",
+                           estimate = relative_brier_reduction_pct, lo = relative_pct_lower, hi = relative_pct_upper,
+                           valid=relative_brier_reduction_pct_valid,expected=expected_draws),
+    prepared |> transmute(outcome, modality, comparison, row, metric = "Mean absolute risk change\n(percentage points)",
+                           estimate = mean_absolute_update_pp, lo = absolute_pp_lower, hi = absolute_pp_upper,
+                           valid=mean_absolute_pp_valid,expected=expected_draws))
+  ggplot(data, aes(x = estimate, y = row)) +
+    geom_vline(xintercept = 0, colour = "grey55", linewidth = .4, linetype = "dashed") +
+    geom_errorbar(data = filter(data, is.finite(lo) & is.finite(hi)), aes(xmin = lo, xmax = hi,
+                  colour = modality), orientation = "y", width = .11, linewidth = .65, show.legend = FALSE) +
+    geom_point(data = filter(data, is.finite(estimate)), aes(shape = modality, colour = modality), size = 2.4) +
+    geom_label(data=filter(data,run_mode=="full",is.finite(estimate),!is.finite(lo) | !is.finite(hi)),
+               aes(label=paste0(coalesce(valid,0L),"/",expected)),vjust=-.65,size=2.4,label.padding=grid::unit(.05,"lines"),
+               linewidth=0,show.legend=FALSE) +
+    geom_text(data = filter(data, !is.finite(estimate)), aes(label = paste(modality, "unavailable")),
+              x = 0, hjust = 0, size = 2.75) +
+    facet_grid(rows = vars(outcome), cols = vars(metric), scales = "free_x", switch = "y") +
+    scale_y_continuous(breaks = c(2,1), labels = expression("Checked", plain(PCO)[2]~"Value"),
+                       limits = c(.55,2.45), expand = c(0,0)) +
+    scale_x_continuous(expand = expansion(mult = c(.08,.15))) +
+    scale_colour_manual(NULL, limits=c("ABG","VBG"), values=c(ABG="#0072B2", VBG="#9B4C08")) +
+    scale_shape_manual(NULL, limits=c("ABG","VBG"), values=c(ABG=16, VBG=17)) +
+    labs(x=NULL, y=NULL) + theme(legend.position="top", legend.text=element_text(size=9),
+      legend.margin=margin(0,0,0,0), panel.grid=element_blank(),
+      panel.grid.major.y=element_line(colour="grey90",linewidth=.35),
+      axis.text=element_text(size=9, colour="grey15"), axis.ticks.x=element_line(colour="grey60"),
+      strip.placement="outside", strip.text.x=element_text(size=9.5,face="bold"),
+      strip.text.y.left=element_text(size=9,face="bold",angle=0,hjust=0),
+      panel.spacing.y=grid::unit(.14,"in"))
+}
+key_figure <- plot_independent_information(display_pairs, outcome_labels, mode)
+save_plot(key_figure, "independent_gas_information", 6.7, 4.75)
+print(key_figure)
+```
+
+\newpage
+
+# Who contributed to each comparison?
+
+```{r}
+#| label: fig-inclusion-flow
+#| fig-width: 6.7
+#| fig-height: 6.15
+#| fig-pos: H
+#| fig-cap: "Cohort eligibility, patient-grouped cross-validation and outcome-specific scoring denominators. The four pattern boxes count encounter-window availability. Unknown gas dates and legacy-flag discrepancies are retained."
+#| fig-alt: "Flow from source encounters through eligibility and five patient folds to the outcome-specific Checked and PCO2 Value counts."
+plot_inclusion_flow <- function(flow, labels) {
+  count <- function(section,group,field="encounters") {
+    i <- match(paste(section,group),paste(flow$section,flow$group))
+    stopifnot(!anyNA(i))
+    format(flow[[field]][i],big.mark=",",trim=TRUE,scientific=FALSE)
+  }
+  counts <- function(group) paste(count("cohort",group),"encounters /",count("cohort",group,"patients"),"patients")
+  ex <- filter(flow,section=="excluded",!group %in% c("Outside patient sample","Flag/value discordance"),encounters>0)
+  ex_text <- if(nrow(ex)) paste(format(ex$encounters,big.mark=",",trim=TRUE),tolower(ex$group),collapse="\n") else "0 encounters"
+  pattern <- c("Neither","ABG","VBG","Both")
+  box <- tibble(x=c(28,77,28,77,28,50,13,38,63,88),y=c(94,90,80,72,66,52,38,38,38,38),
+    w=c(54,42,54,42,54,88,23,23,23,23),h=c(9,13,9,14,9,9,9,9,9,9),
+    kind=c("cohort","excluded","cohort","excluded","cohort","validation",rep("pattern",4)),
+    label=c(paste("Enriched source extract\n",counts("Source")),paste("Excluded at eligibility\n",ex_text),
+      paste("Eligible adult ED / inpatient encounters in 2022\n",counts("Eligible")),
+      paste0("Patient sampling and source flags\n",count("excluded","Outside patient sample")," outside sample\n",
+             count("audit","Source flag missing or discordant")," with flag discrepancies retained"),
+      paste("Analysis sample\n",counts("Analysis")),
+      "Five patient folds · each eligible encounter scored once\nAll encounters from a patient stay in the same fold",
+      paste0(c("Neither","ABG only","VBG only","Both gases"),"\n",count("encounter_pattern",pattern))))
+  segments <- tibble(x=c(28,55,28,55,28,50,13),y=c(89.5,94,75.5,80,61.5,47.5,45.2),
+                     endx=c(28,56,28,56,28,50,88),endy=c(84.5,94,70.5,78,56.5,45.2,45.2))
+  cells <- tidyr::expand_grid(outcome=names(labels),comparison=c("recorded_result","expanded"),gas=c("ABG","VBG")) |>
+    mutate(x=rep(c(46,62,79,94),length(labels)), y=21-4.4*(match(outcome,names(labels))-1),
+           label=count("scoring",paste(gas,outcome,comparison,sep="/")))
+  ggplot() +
+    geom_segment(data=segments,aes(x=x,y=y,xend=endx,yend=endy),colour="grey45",linewidth=.42) +
+    annotate("segment",x=c(13,38,63,88),xend=c(13,38,63,88),y=45.2,yend=42.5,colour="grey45",
+             linewidth=.42,arrow=grid::arrow(length=grid::unit(.055,"in"),type="closed")) +
+    geom_rect(data=box,aes(xmin=x-w/2,xmax=x+w/2,ymin=y-h/2,ymax=y+h/2,fill=kind),colour="grey50",linewidth=.4) +
+    geom_text(data=box,aes(x=x,y=y,label=label),size=3,lineheight=1.05) +
+    scale_fill_manual(values=c(cohort="#ECF3F7",excluded="#F5F5F5",validation="#DBEAF2",pattern="#EDF5F8")) +
+    annotate("text",x=1,y=29,label="Scored encounters",hjust=0,fontface="bold",size=3.15) +
+    annotate("text",x=c(54,86.5),y=29,label=c('"Checked"','plain(PCO)[2]~"Value"'),parse=TRUE,size=3.2) +
+    annotate("text",x=c(46,62,79,94),y=25.7,label=rep(c("ABG","VBG"),2),size=3.1) +
+    annotate("segment",x=1,xend=99,y=23.7,yend=23.7,linewidth=.35,colour="grey50") +
+    annotate("text",x=1,y=21-4.4*(seq_along(labels)-1),label=unname(labels),hjust=0,size=3.05) +
+    geom_text(data=cells,aes(x=x,y=y,label=label),size=3.05) +
+    annotate("text",x=1,y=2.4,hjust=0,size=2.85,label="All v3 mortality states contribute on the same eligible encounter population.") +
+    coord_cartesian(xlim=c(0,100),ylim=c(0,100),expand=FALSE) + theme_void() + theme(legend.position="none")
+}
+flow_figure <- plot_inclusion_flow(flow,outcome_labels)
+save_plot(flow_figure,"inclusion_flow",6.7,6.15)
+print(flow_figure)
+```
+
+The qualifying phenotype date can follow admission. All encounters from a patient share one outer fold. Each eligible encounter contributes one out-of-fold prediction per model and has equal weight in the primary analysis.
+
+\newpage
+
+# Paired scores and changes in predicted risk
+
+For mortality, the event column sums the fractional weights and reports expected deaths. For the three binary outcomes it counts recorded events. We refit the routine model in each population using patient region, demographics, setting, conditions, vital signs and nongas laboratory results. ABG is the arterial-labeled field, which can include an unspecified specimen. VBG is the venous field. Each pair uses only the gas named. Adding the Checked and PCO~2~ Value gains would mix estimates with different denominators.
+
+```{r}
+#| label: independent-score-table
+score_display <- function(x,digits) ifelse(is.finite(x),formatC(x,format="f",digits=digits),"—")
+table_rows <- display_pairs |> transmute(Information=if_else(comparison=="recorded_result","Checked","PCO$_{2}$ Value"),
+  Gas=modality,events_n=paste(if_else(outcome=="death60",formatC(events,format="f",digits=1,big.mark=","),formatC(events,format="f",digits=0,big.mark=",")),format(n,big.mark=",",trim=TRUE),sep=" / "),
+  before=score_display(brier_before,5),after=score_display(brier_after,5),gain=score_display(brier_gain,5),
+  reduction=score_display(relative_brier_reduction_pct,2),movement=score_display(mean_absolute_update_pp,2))
+knitr::kable(table_rows,format="latex",booktabs=TRUE,linesep="",escape=FALSE,align="llrrrrrr",
+  col.names=c("Information","Gas","Events / n","Before","After","Gain","Reduction (\\%)","Change (pp)")) |>
+  kableExtra::add_header_above(c(" "=3,"Brier score"=4,"Mean absolute"=1)) |>
+  kableExtra::pack_rows(index=setNames(rep(4L,length(outcome_labels)),unname(outcome_labels)),latex_gap_space="0.1em") |>
+  kableExtra::kable_styling(font_size=8,latex_options="HOLD_position")
+```
+
+Brier gain is the before score minus the after score. Percentage reduction divides this gain by the before score. Mean absolute risk change averages the magnitude of each encounter's change in predicted probability. Each refit recomputes both metrics.
+
+\newpage
+
+# Inverse-probability weighting of the numerical value
+
+For each gas and outcome, the target is the outcome-known case mix where the predicted recording probability for each gas is at least 5%. Separate training-fold models use age, sex, race/ethnicity, region, encounter setting and conditions recorded at least 365 days before qualification. Normalized inverse probabilities weight the same out-of-fold risk pairs. Recording means a numerical result exists in the encounter. ESS is the effective measured sample size. Support is the percentage of the outcome-known target retained. The capped comparison uses each training fold's 99th percentile of measured inverse weights. Unmeasured indications may affect which patients have gas results.
+
+```{r}
+#| label: ipw-standardized-values
+weighted <- ipw |> filter(contrast=="ipw" | is.na(contrast)) |>
+  transmute(target, Gas=sub("/.*","",target),outcome=sub("^[^/]+/([^/]+)/.*$","\\1",target),
+            Outcome=unname(outcome_labels[outcome]),n,events,rel=relative_brier_reduction_pct,change=mean_absolute_pp,
+            relative_pct_lower,relative_pct_upper,absolute_pp_lower,absolute_pp_upper)
+with_interval <- function(x,lo,hi) {
+  ifelse(is.finite(lo) & is.finite(hi),sprintf("%.2f (%.2f, %.2f)",x,lo,hi),score_display(x,2))
+}
+weight_display <- weighted |> left_join(point$diagnostics,by="target") |>
+  transmute(Outcome,Gas,measured=n,events,support=100*target_fraction,ESS=round(ess),
+            reduction=with_interval(rel,relative_pct_lower,relative_pct_upper),
+            change=with_interval(change,absolute_pp_lower,absolute_pp_upper))
+knitr::kable(weight_display,booktabs=TRUE,digits=2,col.names=c("Outcome","Gas","N","Events","Support (%)","ESS","Brier (%)","Change (pp)")) |>
+  kableExtra::kable_styling(font_size=8,latex_options=c("hold_position","scale_down"))
+ipw_comparison <- ipw |> filter(!is.na(contrast)) |>
+  mutate(label=recode(contrast,on_support="Observed",ipw="Weighted",capped="Capped"),
+         Outcome=unname(outcome_labels[sub("^[^/]+/([^/]+)/.*$","\\1",target)]),Gas=sub("/.*","",target)) |>
+  select(Outcome,Gas,label,relative_brier_reduction_pct,mean_absolute_pp) |>
+  tidyr::pivot_wider(names_from=label,values_from=c(relative_brier_reduction_pct,mean_absolute_pp))
+if(nrow(ipw_comparison) && all(c("relative_brier_reduction_pct_Weighted","mean_absolute_pp_Capped") %in% names(ipw_comparison))) {
+  z <- ipw_comparison |> select(Outcome,Gas,ends_with("Observed") & starts_with("relative"),ends_with("Weighted") & starts_with("relative"),
+    ends_with("Capped") & starts_with("relative"),ends_with("Observed") & starts_with("mean"),
+    ends_with("Weighted") & starts_with("mean"),ends_with("Capped") & starts_with("mean"))
+  knitr::kable(z,booktabs=TRUE,digits=2,col.names=c("Outcome","Gas",rep(c("Observed","Weighted","Capped"),2))) |>
+    kableExtra::add_header_above(c(" "=2,"Brier reduction (%)"=3,"Mean absolute change (pp)"=3)) |>
+    kableExtra::kable_styling(font_size=8,latex_options="hold_position")
+}
+```
+
+The eight IPW comparisons are the sole sensitivity analysis. For each outcome the two modalities use the same recording-probability support. The balance table gives the largest absolute standardized difference across the recording-model covariates relative to that target. The private aggregate tables include every covariate and the full-run refit intervals.
+
+```{r}
+#| label: ipw-balance-summary
+if(nrow(point$balance)) {
+  bal <- point$balance |> filter(is.finite(smd)) |> group_by(target,weighting) |>
+    summarise(max_smd=max(abs(smd)),.groups="drop") |> tidyr::pivot_wider(names_from=weighting,values_from=max_smd)
+  point$diagnostics |> left_join(bal,by="target") |>
+    transmute(Outcome=unname(outcome_labels[sub("^[^/]+/([^/]+)/.*$","\\1",target)]),Gas=sub("/.*","",target),
+              Observed=on_support,Weighted=ipw,Capped=capped,Max_weight=max_weight,Capped_pct=100*fraction_capped) |>
+    knitr::kable(booktabs=TRUE,digits=3,col.names=c("Outcome","Gas","Observed","Weighted","Capped","Max weight","Capped (%)")) |>
+    kableExtra::add_header_above(c(" "=2,"Maximum absolute standardized difference"=3," "=2)) |>
+    kableExtra::kable_styling(font_size=8,latex_options="hold_position")
+}
+```
+
+# Captured mortality and probability updates
+
+The qualifying date anchors the 60-day outcome. Definite captured death contributes 1. Outside-window and no-record states contribute 0. For possible death, the endpoint averages the available preceding-month and reported-month probabilities, each based on equally likely feasible days. Fully unresolved records contribute 0.5 by assumption. Every encounter has equal weight in the primary scores. These probabilities represent uncertainty in captured death timing. Qualifying gas dates help establish survival in the v3 source. The state counts by gas pattern are in the ascertainment audit.
+
+The last eligible 60-day window ends on `r format(latest_eligible_day60,"%d %B %Y")`. Both preparation reference dates, June 2023 and June 2024, fall after that horizon. This establishes calendar coverage. Deaths can go unrecorded in participating sources, so an encounter with no death record contributes zero to this captured-death endpoint.
+
+```{r}
+#| label: fractional-mortality-states
+state_counts <- death_audit |>
+  mutate(State=factor(mortality_state,
+    levels=c("definite","possible","unresolved","outside","no_record"),
+    labels=c("Definite","Possible","Fully unresolved","Outside window","No death record"))) |>
+  group_by(State,.drop=FALSE) |>
+  summarise(Encounters=sum(encounters),`Expected captured deaths`=round(sum(expected_deaths),2),.groups="drop")
+show_table(state_counts,"Encounter contributions to the single 60-day mortality endpoint.")
+```
+
+The expected Brier loss is the event probability times the squared error for an event, plus its complement times the squared error for a nonevent. Mortality log loss and calibration use the same fractional event mass. Discrimination uses fractional event and nonevent mass at each prediction threshold. Patient bootstrap intervals condition on the specified mortality rule.
+
+```{r}
+#| label: magnitude-of-observed-updates
+primary_ids <- paste(names(gas_names),"death60","expanded",sep="/")
+primary <- Filter(function(nm) nm %in% information$target,primary_ids)
+if (length(primary)) {
+  show_table(information |> filter(target %in% primary) |>
+    transmute(Gas=sub("/.*","",target), `Before (%)`=100*before, `After (%)`=100*after,
+              `RMS update (pp)`=rms_pp,`At least 5 pp (%)`=100*proportion_5pp,
+              `At least 10 pp (%)`=100*proportion_10pp),"Recorded mortality risks before and after adding pCO2 and absolute update thresholds.")
+}
+```
+
+```{r}
+#| label: risk-update-figures
+#| fig-width: 7
+#| fig-height: 4
+#| fig-cap:
+#|   - "Mean out-of-fold mortality risks before and after adding numerical pCO2, standardized to the same encounters. Full-run ribbons are pointwise 95% patient-refit intervals."
+#|   - "Mean change in out-of-fold mortality risk across the supported pCO2 range. Full-run ribbons are pointwise 95% patient-refit intervals."
+#| fig-alt: "Probability and risk-change curves by gas modality, with support restrictions and pointwise ribbons."
+if (any(curve_data$target %in% primary_ids)) {
+  main <- curve_data |> filter(target %in% primary_ids) |> mutate(gas=sub("/.*","",target))
+  marginal <- main |> filter(profile=="Standardized")
+  risks <- bind_rows(marginal |> transmute(gas,co2,stage="Before value",risk=pre,lo=pre_low,hi=pre_high),
+                     marginal |> transmute(gas,co2,stage="With value",risk=post,lo=post_low,hi=post_high))
+  risk_plot <- ggplot(risks,aes(co2,100*risk,colour=stage,linetype=stage)) +
+    geom_ribbon(data=filter(risks,is.finite(lo) & is.finite(hi)),aes(ymin=100*lo,ymax=100*hi,fill=stage),colour=NA,alpha=.15)+geom_line(linewidth=.8)+
+    facet_wrap(~gas)+scale_colour_viridis_d(end=.75)+scale_fill_viridis_d(end=.75)+
+    labs(x="Recorded pCO2 (mmHg)",y="Mean predicted mortality (%)",colour=NULL,fill=NULL,linetype=NULL)
+  update_plot <- ggplot(marginal,aes(co2,change_pp))+geom_hline(yintercept=0,colour="grey60")+
+    geom_ribbon(data=filter(marginal,is.finite(change_pp_low) & is.finite(change_pp_high)),aes(ymin=change_pp_low,ymax=change_pp_high),fill="#56B4E9",alpha=.3)+
+    geom_line(linewidth=.8,colour="#0072B2")+facet_wrap(~gas)+labs(x="Recorded pCO2 (mmHg)",y="Risk change (percentage points)")
+  print(risk_plot)
+  print(update_plot)
+  save_plot(risk_plot,"pre_post_risk")
+  save_plot(update_plot,"risk_update")
+}
+```
+
+```{r}
+#| label: odds-update-and-support
+#| fig-width: 7
+#| fig-height: 4
+#| fig-cap:
+#|   - "Model-implied conditional odds updates at profiles nearest the 10th, 50th and 90th percentiles of baseline risk. Full-run ribbons are pointwise 95% patient-refit intervals."
+#|   - "Minimum observed gas count within 5 mmHg across baseline-risk tertiles. Curves use a contiguous grid supported in all three tertiles."
+#| fig-alt: "Low-, middle-, and high-baseline-risk odds updates on a log scale with measured gas support."
+if (any(curve_data$target %in% primary_ids)) {
+  lr <- ggplot(main |> filter(profile!="Standardized"),aes(co2,exp(log_lr),colour=profile,linetype=profile))+
+    geom_hline(yintercept=1,colour="grey60")+geom_ribbon(data=filter(main,profile!="Standardized",is.finite(log_lr_low) & is.finite(log_lr_high)),aes(ymin=exp(log_lr_low),ymax=exp(log_lr_high),fill=profile),
+      alpha=.1,colour=NA)+geom_line(linewidth=.75)+facet_wrap(~gas)+scale_y_log10()+
+    scale_colour_viridis_d(end=.75)+scale_fill_viridis_d(end=.75)+
+    labs(x="Recorded pCO2 (mmHg)",y="Post-result / pre-result odds",colour=NULL,fill=NULL,linetype=NULL)
+  support_plot <- ggplot(marginal,aes(co2,support))+geom_line(linewidth=.8)+facet_wrap(~gas)+
+    labs(x="Recorded pCO2 (mmHg)",y="Minimum encounters within 5 mmHg\nacross three baseline-risk strata")
+  print(lr)
+  print(support_plot)
+  save_plot(lr,"conditional_lr")
+  save_plot(support_plot,"curve_support")
+}
+```
+
+For each supported gas value the standardized curve averages over the same encounter reference population. The conditional odds curves use fixed individual profiles. Pointwise uncertainty includes refitting both models and reselecting their penalties. The curves describe a statistical reveal of a recorded result. Day-resolution data do not establish which information was available to the clinician at that moment.
+
+# How much comes from Checked and from PCO₂ Value?
+
+```{r}
+#| label: cohort-entry
+show_table(tibble(Criterion=c("Arterial gas","Venous gas","Obesity","Predisposing condition","Respiratory failure","Ventilatory support"),
+  Encounters=vapply(d[entry],function(x) sum(x==1,na.rm=TRUE),numeric(1))),
+  "Overlapping qualifying criteria among sampled encounters.")
+```
+
+```{r}
+#| label: observed-practice-partition
+stage_gains <- partitions |>
+  transmute(target,stage=factor(contrast,levels=c("checked","value","total")),gain) |>
+  tidyr::pivot_wider(names_from=stage,names_expand=TRUE,values_from=gain)
+partition_display <- validation |> filter(endsWith(target,"/partition")) |>
+  left_join(stage_gains,by="target",relationship="one-to-one") |>
+  mutate(Gas=sub("/.*","",target)) |> arrange(match(outcome,names(outcome_labels)),Gas) |>
+  transmute(Outcome=unname(outcome_labels[outcome]),Gas,Checked=brier_text(checked),Value=brier_text(value),
+    Total=brier_text(total),`Value share (%)`=if_else(is.finite(total) & total>0,sprintf("%.1f",100*value/total),"—"))
+show_table(partition_display,"Additive raw Brier gains on one population per gas and outcome. Value share divides the numerical gain by a positive total gain.")
+```
+
+For this same-population partition, Checked allows routine risk to differ in measured encounters. The numerical step compares their measured-only routine model with the same model plus pCO₂. Unchecked encounters keep exactly the same prediction in that step. The numerical Brier gain equals the checked fraction times the within-checked raw gain. An encounter can enter the study through testing, diagnosis or ventilation. A gas may precede or follow an intervention and can influence diagnosis coding.
+
+```{r}
+#| label: calibration-summary
+#| fig-width: 7
+#| fig-height: 4
+#| fig-cap: "Mortality calibration in out-of-fold encounters by decile of predicted risk. Points show mean fractional mortality, and the diagonal indicates perfect agreement."
+#| fig-alt: "Observed versus predicted mortality by risk decile for each gas model."
+if (any(cal$target %in% primary_ids)) {
+  cp <- ggplot(cal |> filter(target %in% primary_ids) |> mutate(gas=sub("/.*","",target)),
+               aes(mean_prediction,observed,colour=stage,shape=stage))+
+    geom_abline(slope=1,intercept=0,colour="grey60")+geom_point(size=2)+facet_wrap(~gas)+
+    scale_colour_viridis_d(end=.75)+labs(x="Mean prediction",y="Fractional mortality proportion",colour=NULL,shape=NULL)
+  print(cp)
+  save_plot(cp,"calibration")
+}
+```
+
+# Bicarbonate availability
+
+The audit counts pooled bicarbonate and independently verified serum or plasma chemistry by encounter gas pattern. An uncertain specimen or assay stays visible as unverified. Chemistry metadata do not determine inclusion in any gas comparison.
+
+```{r}
+#| label: bicarbonate-availability
+show_table(chemistry$coverage,"Encounter counts by gas pattern, pooled bicarbonate and verified independent chemistry.")
+show_table(chemistry$sources,"Verification of optional chemistry source records. No bicarbonate models are fitted.")
+```
+
+# Validation receipt
+
+```{r}
+#| label: run-receipt
+show_table(count(validation,status),"Registered comparisons and curve checks by completion status.")
+show_table(count(interval_receipt,interval_status),"Scalar intervals by refit status.")
+if(any(interval_receipt$interval_status=="Incomplete refits"))
+  show_table(filter(interval_receipt,interval_status=="Incomplete refits"),"Unavailable interval limits and finite refit counts.")
+if (any(validation$status!="PASS"))
+  show_table(validation |> filter(status!="PASS") |> count(detail,name="targets"),"Reasons for unavailable comparisons.")
+jsonlite::write_json(list(run=id,input_kind=source_kind,mode=mode,patient_fraction=fraction,seed=1234,
+  input_sha256=fingerprint,mortality_sha256=mortality_sha,mortality_source=if(synthetic) "Synthetic fixture" else release_receipt,chemistry_sha256=chem_sha,patient_encounter_fold_sha256=split_sha256,
+  workbook_sha256=source_sha,runtime=R.version.string,packages=as.list(versions),
+  evaluation="Five outer patient folds and five inner folds, pooled encounter-average scoring",
+  mortality_endpoint="v3 day 60, equal available feasible-day fractions, unresolved 0.5",predictor_window="Index encounter",primary_comparisons=16L,ipw_sensitivities=8L,support_min_each=.05,history_days=365,
+  refit_draws=draws,curve_draws=band_draws,workers=workers,checkpoint_identity=identity_hash,
+  validation=as.data.frame(count(validation,status)),intervals=as.data.frame(count(interval_receipt,interval_status)),private_outputs=TRUE),
+  path(output,"run_manifest.json"),pretty=TRUE,auto_unbox=TRUE)
+```
+
+The aggregate files accompany this report in the private run directory. They include the feature manifest, model registry, discrimination and calibration measures, patient-bootstrap refit diagnostics, mortality-state audit, and the supported range and sample size for each curve.

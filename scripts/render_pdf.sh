@@ -350,6 +350,7 @@ create_clean_output_bundle() {
   local diagnostics_status="unknown"
   local diagnostics_detail="unknown"
   local extracted_n="unknown"
+  local run_eligible_n="unknown"
   local analytic_n="unknown"
   local abg_n="unknown"
   local vbg_n="unknown"
@@ -387,6 +388,9 @@ create_clean_output_bundle() {
     abg_n="$(awk -F, 'NR > 1 {gsub(/^"|"$/, "", $1); gsub(/^"|"$/, "", $2); if ($1 == "ABG-tested encounters") {print $2; exit}}' "${RESULTS_DIR}/cohort_flow_summary.csv")"
     vbg_n="$(awk -F, 'NR > 1 {gsub(/^"|"$/, "", $1); gsub(/^"|"$/, "", $2); if ($1 == "VBG-tested encounters") {print $2; exit}}' "${RESULTS_DIR}/cohort_flow_summary.csv")"
   fi
+  if [[ -f "${RESULTS_DIR}/run_metadata.csv" ]]; then
+    run_eligible_n="$(Rscript --vanilla -e 'metadata <- utils::read.csv(commandArgs(TRUE)[[1]]); cat(metadata$subset_n[[1]])' "${RESULTS_DIR}/run_metadata.csv")"
+  fi
   overall_build_status="${overall_build_status:-unknown}"
   diagnostics_status="${diagnostics_status:-unknown}"
   diagnostics_detail="${diagnostics_detail:-unknown}"
@@ -411,7 +415,9 @@ create_clean_output_bundle() {
     printf -- '- Diagnostics status: `%s`\n' "${diagnostics_status}"
     printf -- '- Git commit: `%s`\n' "${git_ref}"
     printf -- '- Dirty worktree entries at bundle creation: `%s`\n\n' "${git_dirty_count}"
-    printf '## Cohort Counts\n\n'
+    printf '## Analysis population\n\n'
+    printf -- '- Eligible encounters used for this run: `%s`\n\n' "${run_eligible_n}"
+    printf '## Source cohort before run sampling\n\n'
     printf -- '- Extracted encounter cohort: `%s`\n' "${extracted_n}"
     printf -- '- Analytic ED/inpatient cohort: `%s`\n' "${analytic_n}"
     printf -- '- ABG-tested encounters: `%s`\n' "${abg_n}"
@@ -608,6 +614,11 @@ create_clean_output_bundle() {
     Results/stacked_ror_validation_status.csv \
     Results/stacked_ror_fit_diagnostics.csv \
     Results/stacked_ror_vs_table2_validation.csv \
+    Results/primary_interval_comparison.csv \
+    Results/figure_2_coordinate_audit.csv \
+    Results/mi_weight_diagnostics_by_imputation.csv \
+    Results/discordance_tail_support_by_bin.csv \
+    Results/diagnostics_summary.csv \
     Results/risk_difference_validation_status.csv \
     Results/baseline_relative_predicted_odds_validation_status.csv \
     Results/risk_difference_standardization_audit.csv \
@@ -647,6 +658,8 @@ create_clean_output_bundle() {
     Results/duplicate_asset_audit.csv \
     Results/diagnostics_audit.md \
     Results/diagnostics_audit_summary.csv \
+    Results/mortality_v3_endpoint_counts.csv \
+    Results/mortality_v3_legacy_60d_audit.csv \
     Results/diagnostics_audit_issues.csv \
     Results/run_config.json \
     Results/run_metadata.csv \
@@ -870,8 +883,13 @@ write_publication_quality_pdf_scan <- function(txt, scanner, path) {
 	    lr_required_checks <- list(
 	      list(
 	        check = "likelihood_ratio_definition_present",
-	        pattern = "Likelihood ratios are defined as pCO2-conditioned predicted outcome odds divided by the common weighted target-population baseline odds",
+	        pattern = "updates the odds after learning both the modality and its pCO2 result",
 	        severity = "Fatal"
+	      ),
+	      list(
+	        check = "result_only_likelihood_ratio_reference_present",
+	        pattern = "A result-only LR conditional on modality would use that modality",
+	        severity = "Major"
 	      ),
 	      list(
 	        check = "likelihood_ratio_formula_present",
@@ -914,7 +932,6 @@ write_publication_quality_pdf_scan <- function(txt, scanner, path) {
 	    list(check = "no_active_figure_3_caption", pattern = "Figure 3. ", severity = "Fatal", fixed = TRUE, ignore_case = TRUE),
 	    list(check = "no_prognostic_likelihood_ratio_wording", pattern = "prognostic likelihood ratio", severity = "Major", fixed = TRUE, ignore_case = TRUE),
 	    list(check = "no_prognostic_lr_wording", pattern = "prognostic lr", severity = "Major", fixed = TRUE, ignore_case = TRUE),
-	    list(check = "no_model_based_likelihood_ratio_wording", pattern = "model-based likelihood ratio", severity = "Major", fixed = TRUE, ignore_case = TRUE),
 	    list(check = "no_not_diagnostic_likelihood_ratio_wording", pattern = "not diagnostic likelihood ratio", severity = "Major", fixed = TRUE, ignore_case = TRUE),
 	    list(check = "no_replacement_character", pattern = "\uFFFD", severity = "Major", fixed = TRUE, ignore_case = FALSE),
     list(check = "no_utf8_mojibake", pattern = mojibake_pattern, severity = "Major", fixed = FALSE, ignore_case = FALSE)

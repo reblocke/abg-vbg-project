@@ -1,6 +1,8 @@
 # ABG–VBG: incremental prognostic information — implementation planning packet
 
-Status: proposed exploratory follow-on analysis; not implemented, not a preregistration, not an amendment to the submitted manuscript analysis.
+This packet records the original exploratory proposal. The [implemented supplemental workbook](../../Code%20Drafts/ABG-VBG-incremental-prognostic-information.qmd) and its [execution instructions](../../README.md#incremental-prognostic-information-supplement) reflect the subsequent investigator decisions on the primary target, recorded mortality convention, and verified chemistry.
+
+The [current execution plan](pre-run-analysis-plan.md) specifies 16 encounter-window primary comparisons, one fractional v3 mortality endpoint and eight IPW Value sensitivities. The bicarbonate task is an availability audit. The three ticket documents below preserve the exploratory designs.
 
 ## Scientific objective
 

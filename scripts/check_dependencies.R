@@ -1,6 +1,6 @@
 #!/usr/bin/env Rscript
 
-# Deterministic direct-dependency audit for the Quarto notebook and
+# Deterministic direct-dependency audit for the Quarto workbooks and
 # reproducibility scripts. This is designed to run with `Rscript --vanilla`.
 
 options(warn = 1)
@@ -71,6 +71,7 @@ extract_seed_pkgs <- function(path) {
 
 audit_paths <- c(
   file.path(project_root, "Code Drafts", "ABG-VBG-analysis.qmd"),
+  file.path(project_root, "Code Drafts", "ABG-VBG-incremental-prognostic-information.qmd"),
   file.path(project_root, "scripts", "check_env.R"),
   file.path(project_root, "scripts", "check_dependencies.R")
 )

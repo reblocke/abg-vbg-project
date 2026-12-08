@@ -20,6 +20,7 @@ renv/staging/
 
 # Generated analysis and audit outputs
 /Results/
+/Results-incremental-prognostic-information/
 /tmp/
 /Code Drafts/Results/
 /Code Drafts/figs/

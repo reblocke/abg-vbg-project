@@ -17,7 +17,7 @@ The repository does not track patient-level data, the local codebook, manuscript
 
 ## Quick start
 
-Run all commands from the repository root with R 4.3 or newer.
+Run all commands from the repository root with R 4.3 or newer. The manuscript reads `full_db.dta` and the authorized private mortality v3 release. Place the release at `data/mortality-v3` or point `ABGVBG_MORTALITY_V3_RELEASE_DIR` to its directory. The notebook uses its `runtime-merged` Python environment and official reader to join every accepted `AFTER_EXCLUSION` encounter before study exclusions.
 
 1. Restore the locked environment:
 
@@ -45,6 +45,22 @@ Rscript --vanilla scripts/check_dependencies.R
 ```
 
 The wrapper writes generated artifacts under ignored `Results/` and performs environment, output, PDF, and publication-quality postflight checks. Dataset scope (`run_mode` and `pilot_frac`) and machine-local resource controls are the only supported execution variations.
+
+## Incremental prognostic information supplement
+
+The [supplemental workbook](Code%20Drafts/ABG-VBG-incremental-prognostic-information.qmd) estimates the added predictive information in recorded arterial-labeled and venous pCO2 within their measured populations. Its dedicated renderer writes a PDF, aggregate tables, curves, and validation receipt to a new private run directory. The default output root is `Results-incremental-prognostic-information/`. To publish on a secure volume, set `ABG_OUTPUT_ROOT` to a dedicated results directory beneath an existing parent. Set `ABG_SCRATCH_DIR` to a separate, existing private directory for the staged workbook and intermediates.
+
+```sh
+ABG_SCRATCH_DIR="/path/to/verified/private/scratch" scripts/render_incremental_prognostic.sh pilot 0.01
+```
+
+Set `ABGVBG_MORTALITY_V3_RELEASE_DIR` to the private manuscript v3 handoff containing `release.json` and its authenticated reader environment. The workbook joins the complete encounter parent and applies the prespecified fractional day-60 rule. Four outcomes share the encounter window for predictors. The workbook retains numerical results with uncertain dates. The optional `verified_serum_chemistry.csv` contributes to the bicarbonate availability audit. Unverified source records are counted, and encounters remain eligible for the primary comparisons. [Analysis plan](docs/incremental-prognostic-information/pre-run-analysis-plan.md)
+
+Use the locked R packages, Quarto PDF toolchain, Poppler, Perl and either `shasum` or `sha256sum`. The default data directory is `data/`. For a synthetic render, run `Rscript tests/fixtures/make_incremental_fixture.R <new-fixture-directory>`, set `ABG_DATA_DIR` to it, and use `pilot 1`. For the development tests, restore the project, install `testthat` and its dependencies with `Rscript -e 'renv::install("testthat@3.2.3")'`, then run `Rscript -e 'testthat::test_dir("tests/testthat")'`. The renderer tests use `processx`, which this installation supplies. Both test packages are declared in `Suggests`. A future intentional lockfile update can be reviewed with `renv::snapshot()`.
+
+The pilot exercises 20 complete patient-bootstrap refits for feasibility. Use `scripts/render_incremental_prognostic.sh full 1` for the full PDF with 499 scalar refits and 199 pointwise mortality-curve refits. The renderer keeps atomic checkpoints in private scratch. Repeating the same invocation with the same scratch root can resume complete replicates after interruption. The cache identity includes the workbook, data, chemistry provenance, patient folds and runtime. Set `ABG_REFIT_WORKERS` to the measured number of concurrent replicates the machine can support. Its default is one.
+
+For a checkpointed restart across checkout updates, set `ABG_RESUME_QMD` to the absolute path of the original run's staged supplemental workbook. The renderer records and checks the source hash in the run manifest.
 
 ## Data access
 
