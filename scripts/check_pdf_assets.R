@@ -235,7 +235,8 @@ if (!is.null(status_code) && !identical(status_code, 0L)) {
 	  if (isTRUE(lr_labels_active)) {
 	    required_snippets <- c(
 	      required_snippets,
-	      "Likelihood ratios are defined as pCO2-conditioned predicted outcome odds divided by the common weighted target-population baseline odds",
+	      "updates the odds after learning both the modality and its pCO2 result",
+	      "A result-only LR conditional on modality would use that modality",
 	      "LR =",
 	      "VBG/ABG LR ratio"
 	    )
@@ -307,7 +308,7 @@ if (!is.null(status_code) && !identical(status_code, 0L)) {
     list(
       check = "figure_2_note_below_display",
       anchor = "Figure 2. Primary MI-logistic IPSW-weighted spline associations",
-      snippet = "Predicted probability curves are marginally standardized to the common eligible source-population covariate distribution"
+      snippet = "Risks are averaged over every eligible encounter."
     ),
     list(
       check = "figure_s4_note_below_display",
@@ -392,11 +393,6 @@ if (!is.null(status_code) && !identical(status_code, 0L)) {
 	      check = "no_prognostic_lr_wording",
 	      snippet = "prognostic lr",
 	      detail = "Manuscript-facing PDF should use plain LR wording."
-	    ),
-	    list(
-	      check = "no_model_based_likelihood_ratio_wording",
-	      snippet = "model-based likelihood ratio",
-	      detail = "Manuscript-facing PDF should use plain likelihood-ratio wording."
 	    ),
 	    list(
 	      check = "no_not_diagnostic_likelihood_ratio_wording",

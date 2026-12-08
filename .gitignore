@@ -6,7 +6,7 @@
 .RDataTmp
 .Ruserdata
 .Rlib/
-renv/library/
+/renv/library
 renv/staging/
 *.rds
 *.RDS
@@ -16,12 +16,13 @@ renv/staging/
 *.rdb
 
 # Restricted local inputs
-/data/
+/data
 
 # Generated analysis and audit outputs
-/Results/
+/Results
+/Results-incremental-prognostic-information
 /tmp/
-/Code Drafts/Results/
+/Code Drafts/Results
 /Code Drafts/figs/
 /Code Drafts/output/
 /Code Drafts/Prior versions/

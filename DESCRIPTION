@@ -31,10 +31,12 @@ Imports:
     gbm,
     ggdag,
     ggplot2,
+    glmnet,
     gt,
     gtsummary,
     haven,
     here,
+    jsonlite,
     kableExtra,
     knitr,
     labelled,
@@ -60,3 +62,6 @@ Imports:
     tibble,
     tidyr,
     visdat
+Suggests:
+    processx,
+    testthat
