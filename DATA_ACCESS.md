@@ -4,11 +4,7 @@ This project analyzes restricted TriNetX-derived patient-level data under applic
 
 ## Local inputs
 
-The canonical notebook `Code Drafts/ABG-VBG-analysis.qmd` expects:
-
-- `data/full_db.dta`: primary Stata-format analysis input;
-- `data/full_trinetx.rdata`: legacy local comparison snapshot, when needed; and
-- `data/codebookr.docx`: governed local data dictionary/codebook.
+The canonical notebook reads the complete accepted Stata extract `full_db.dta` from `ABG_DATA_DIR` and authenticates the approved mortality v3 release at `ABGVBG_MORTALITY_V3_RELEASE_DIR`. The join runs on the complete accepted encounter extract before the workbook applies study exclusions or samples patients. Keep the local codebook and any legacy comparison snapshots in approved storage.
 
 The entire `data/` directory is ignored by Git. Do not commit raw extracts, row-level derivatives, codebooks, credentials, or PHI/PII.
 
@@ -24,6 +20,6 @@ The data custodian or analyst should retain, in approved private storage:
 
 ## Public reproducibility boundary
 
-The public repository provides the statistical implementation, locked R environment and selected aggregate review outputs. The supplemental workbook includes a synthetic fixture generator for testing the full rendering workflow. Reproducing the study estimates requires authorized access to the encounter extract and the mortality v3 release. [Setup and rendering instructions](README.md)
+The public repository provides the statistical implementation, locked R environment, synthetic test fixture generator and a summary of validation. Store the successor's study outputs, detailed run logs, checkpoints and private worklog in approved private storage. Reproducing the study estimates requires authorized access to the encounter extract and the mortality v3 release. [Setup and rendering instructions](README.md)
 
 Release artifacts must pass direct-identifier, row-level-data, absolute-path, and disclosure review before publication. Screening flags are review prompts and do not replace institutional or data-use requirements.

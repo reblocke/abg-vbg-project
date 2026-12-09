@@ -1,67 +1,31 @@
 Package: abgvbgproject
 Type: Project
-Title: ABG Versus VBG Analysis Project
-Version: 0.1.0
-Date: 2026-07-12
+Title: ABG Versus VBG Descriptive Prognostic Analysis
+Version: 0.1.0.9000
 Authors@R: c(
     person("Brian", "Locke", role = c("aut", "cre")),
     person("Anila", "Mehta", role = "aut")
-  )
-Description: Reproducible R and Quarto analysis project for the ABG versus
-    VBG clinical study.
+    )
+Description: Sampling-adjusted descriptive associations between measured blood gas
+    values and four encounter outcomes, with patient-clustered inference.
 License: MIT + file LICENSE
 Encoding: UTF-8
-Depends:
-    R (>= 4.3.0)
+Depends: R (>= 4.3.0)
 Imports:
-    Matrix,
-    WeightIt,
-    broom,
-    cobalt,
-    codebookr,
-    consort,
-    dagitty,
     digest,
     dplyr,
-    fastshap,
-    flextable,
     fs,
-    future,
-    future.apply,
     gbm,
-    ggdag,
     ggplot2,
-    glmnet,
-    gt,
-    gtsummary,
     haven,
     here,
     jsonlite,
     kableExtra,
     knitr,
-    labelled,
-    lubridate,
     mice,
-    miceadds,
-    mitools,
-    naniar,
-    officer,
-    patchwork,
-    pdftools,
-    progressr,
-    purrr,
-    ragg,
     readr,
     renv,
-    rlang,
     rms,
-    scales,
-    skimr,
-    stringr,
-    survey,
     tibble,
     tidyr,
-    visdat
-Suggests:
-    processx,
-    testthat
+    WeightIt
